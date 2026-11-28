@@ -1,0 +1,46 @@
+---
+name: Live Windows WinRM
+
+"on":
+  workflow_dispatch:
+  push:
+    branches:
+      - codex/virtualbox-winrm
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    if: >-
+      vars.KITCHEN_WINDOWS_CI_ENABLED == 'true' &&
+      github.repository == 'test-kitchen/kitchen-virtualbox' &&
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/codex/virtualbox-winrm')
+    environment: windows-winrm-ci
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        guest: [windows-11-arm64]
+    runs-on:
+      group: kitchen-windows-winrm
+      labels: [self-hosted, macOS, ARM64, kitchen-virtualbox-winrm]
+    concurrency:
+      group: live-winrm-virtualbox
+    env:
+      BUNDLE_WITHOUT: development:smoke
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '4.0'
+          bundler-cache: true
+      - name: Test ${{ matrix.guest }} on virtualbox
+        env:
+          KITCHEN_WINDOWS_BOX_URL: ${{ vars.KITCHEN_WINDOWS_BOX_URL }}
+          KITCHEN_WINDOWS_BOX_SHA256: ${{ vars.KITCHEN_WINDOWS_BOX_SHA256 }}
+          KITCHEN_WINRM_USERNAME: ${{ secrets.KITCHEN_WINRM_USERNAME }}
+          KITCHEN_WINRM_PASSWORD: ${{ secrets.KITCHEN_WINRM_PASSWORD }}
+        run: bash examples/windows/ci-smoke.sh

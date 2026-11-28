@@ -125,6 +125,36 @@ Check that the expected listener is present, then rerun
 `bundle exec kitchen destroy` immediately after the failed create. Destroy
 the VM before changing the configured transport or guest listener port.
 
+### Live Windows CI
+
+The live job needs an isolated Apple silicon macOS runner with Virtualbox
+installed and the label `kitchen-virtualbox-winrm` in the
+`kitchen-windows-winrm` runner group. Restrict the group to this repository
+and its live workflow on trusted branches. The workflow does not run on pull
+requests. Configure the `windows-winrm-ci` environment for the trusted
+branches and set the repository variable `KITCHEN_WINDOWS_CI_ENABLED=true`
+after the runner and environment are ready.
+
+Set environment variables `KITCHEN_WINDOWS_BOX_URL` and
+`KITCHEN_WINDOWS_BOX_SHA256` to a trusted archive and its independently
+verified SHA-256. The script checks the archive before passing it to Kitchen,
+checks the Windows ARM64 architecture in PowerShell, and destroys the guest
+after either outcome. Keep the runner isolated from production networks and
+credentials.
+
+The Vagrant Cloud candidate is the
+[Windows 11 ARM64 Virtualbox box](https://vagrantcloud.com/gusztavvargadr/boxes/windows-11/versions/2607.1.0/providers/virtualbox/arm64/vagrant.box).
+
+The catalogue SHA-256 is:
+
+```text
+90c14b61ae741e686aa0d1b5ad5f062f53c0e47b65bda8127745c1ba19c08baf
+```
+
+Set `KITCHEN_WINRM_USERNAME` and `KITCHEN_WINRM_PASSWORD` as environment
+secrets. The negative check requires an authentication rejection over WinRM
+before completing the PowerShell smoke test.
+
 ## Networking
 
 By default, Kitchen uses a random loopback TCP port to reach the guest over SSH.
