@@ -28,9 +28,17 @@ VBoxManage --version
 config_dir=$(cd -- "$(dirname -- "$0")" && pwd)
 export BUNDLE_GEMFILE="$config_dir/../../Gemfile"
 scratch=$(mktemp -d)
+guest_uuid() {
+  sed -n 's/^virtualbox_uuid: //p' .kitchen/smoke-windows.yml
+}
+
+forwarded_port() {
+  sed -nE 's/^Forwarding\([0-9]+\)="kitchen-winrm,tcp,127\.0\.0\.1,([0-9]+),,[0-9]+"/\1/p'
+}
+
 diagnose_guest() {
   local uuid info endpoint
-  uuid=$(sed -n 's/^virtualbox_uuid: //p' .kitchen/smoke-windows.yml 2>/dev/null)
+  uuid=$(guest_uuid 2>/dev/null)
   if [[ ! $uuid =~ ^[[:xdigit:]-]{36}$ ]]; then
     return
   fi
@@ -38,7 +46,7 @@ diagnose_guest() {
   printf '%s\n' "$info" | grep -E '^(VMState|ostype|nic1|nictype1|Forwarding\([0-9]+\))=' || true
   VBoxManage guestproperty get "$uuid" /VirtualBox/GuestInfo/OS/Product || true
   VBoxManage guestproperty get "$uuid" /VirtualBox/GuestInfo/Net/0/V4/IP || true
-  endpoint=$(sed -nE 's/^Forwarding\([0-9]+\)="kitchen-winrm,tcp,127\.0\.0\.1,([0-9]+),,[0-9]+"/\1/p' <<< "$info")
+  endpoint=$(forwarded_port <<< "$info")
   if [[ $endpoint =~ ^[0-9]+$ ]]; then
     curl --noproxy '*' --max-time 5 -sS -o /dev/null -w 'WinRM HTTP status: %{http_code}\n' \
       "http://127.0.0.1:$endpoint/wsman" || true
@@ -90,7 +98,24 @@ fi
 
 export KITCHEN_VIRTUALBOX_WINDOWS_BOX="$scratch/guest.box"
 
-bundle exec kitchen create
+if ! bundle exec kitchen create; then
+  # Generalised Windows boxes can start WinRM after the first HTTP read times out.
+  grep -q 'Class: HTTPClient::ReceiveTimeoutError' .kitchen/logs/smoke-windows.log
+  original_uuid=$(guest_uuid)
+  port=$(VBoxManage showvminfo "$original_uuid" --machinereadable | forwarded_port)
+  [[ $port =~ ^[0-9]+$ ]]
+  echo 'Waiting for Windows first boot to start WinRM on the existing guest.'
+  deadline=$((SECONDS + 480))
+  until curl --noproxy '*' --max-time 3 --silent --output /dev/null "http://127.0.0.1:$port/wsman"; do
+    if ((SECONDS >= deadline)); then
+      echo 'The WinRM endpoint did not answer within eight minutes of the first read timeout.' >&2
+      exit 1
+    fi
+    sleep 5
+  done
+  bundle exec kitchen create
+  [[ $(guest_uuid) == "$original_uuid" ]]
+fi
 wrong_password=$(ruby -rsecurerandom -e 'print SecureRandom.hex(24)')
 if KITCHEN_WINRM_PROBE=1 KITCHEN_WINRM_PASSWORD="$wrong_password" bundle exec kitchen exec \
   -c 'Write-Output unexpected' > rejection.log 2>&1; then
