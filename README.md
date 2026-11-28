@@ -29,7 +29,7 @@ already has credentials, configure `transport.ssh_key` or
 The `vboxmanage` driver option can point to a binary outside `PATH`.
 
 Set `driver.cpus` to the number of virtual processors and `driver.memory` to
-guest RAM in MB when importing a new VM. Both settings accept positive
+guest RAM in MB when importing a VM or starting a registered-source clone. Both settings accept positive
 integers within VirtualBox 7.2's limits (1–64 CPUs and 4–2,097,152 MB).
 Omit either setting to retain the corresponding value from the image.
 Run `kitchen destroy` followed by
@@ -127,7 +127,7 @@ the VM before changing the configured transport or guest listener port.
 
 ### Live Windows CI
 
-The live job needs an isolated Apple silicon macOS runner with Virtualbox
+The live job needs an isolated Apple silicon macOS runner with VirtualBox
 installed and the label `kitchen-virtualbox-winrm` in the
 `kitchen-windows-winrm` runner group. Restrict the group to this repository
 and its live workflow on trusted branches. The workflow does not run on pull
@@ -143,7 +143,7 @@ after either outcome. Keep the runner isolated from production networks and
 credentials.
 
 The Vagrant Cloud candidate is the
-[Windows 11 ARM64 Virtualbox box](https://vagrantcloud.com/gusztavvargadr/boxes/windows-11/versions/2607.1.0/providers/virtualbox/arm64/vagrant.box).
+[Windows 11 ARM64 VirtualBox box](https://vagrantcloud.com/gusztavvargadr/boxes/windows-11/versions/2607.1.0/providers/virtualbox/arm64/vagrant.box).
 
 The catalogue SHA-256 is:
 
@@ -154,6 +154,29 @@ The catalogue SHA-256 is:
 Set `KITCHEN_WINRM_USERNAME` and `KITCHEN_WINRM_PASSWORD` as environment
 secrets. The negative check requires an authentication rejection over WinRM
 before completing the PowerShell smoke test.
+
+## Clone a registered VirtualBox VM
+
+```yaml
+driver:
+  name: virtualbox
+  source_vm: Ubuntu 24.04 template
+```
+
+Set `source_vm` to the exact name or UUID of a registered, powered-off VM
+instead of setting `box`. Keep the source powered off while Kitchen creates
+the full clone. Kitchen starts the clone and removes only the clone on
+`kitchen destroy`. If VirtualBox leaves files after a failed clone, run
+`kitchen destroy` before retrying.
+
+For templates without the Bento guest bootstrap setup, configure
+`transport.ssh_key` or `transport.password` for an existing SSH user.
+
+Use a trusted template with test data and credentials. The clone copies the
+guest disk, including any credentials stored in it. Kitchen removes inherited
+shared folders, disables extra network adapters, USB controllers, remote
+display, clipboard sharing and drag-and-drop, and configures loopback SSH
+forwarding. Review any other host integrations on the template before using it.
 
 ## Networking
 
@@ -187,7 +210,8 @@ driver:
   already configure its private adapter.
 
 SSH continues to use the first adapter and its loopback NAT forward.
-By default, secondary adapters retain their imported settings. With
+By default, imported VMs retain their secondary adapters and registered-source
+clones have secondary adapters disabled. With
 `private_network` configured, Kitchen replaces adapter 2's attachment and
 disables adapters 3–8 so inherited connections cannot bypass the private network.
 To change private networking for an existing VM or change forwarding while it
