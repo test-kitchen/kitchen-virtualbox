@@ -19,10 +19,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        guest: [windows-11-amd64]
+        guest: [windows-server-2022-amd64]
     runs-on: ubuntu-24.04
     concurrency:
-      group: live-winrm-virtualbox
+      group: live-winrm-virtualbox-server-2022
     env:
       BUNDLE_WITHOUT: development:smoke
     steps:
@@ -64,8 +64,8 @@ jobs:
           bundler-cache: true
       - name: Test ${{ matrix.guest }} on virtualbox
         env:
-          KITCHEN_WINDOWS_BOX_URL: ${{ vars.KITCHEN_WINDOWS_BOX_URL || 'https://vagrantcloud.com/gusztavvargadr/boxes/windows-11/versions/2607.1.0/providers/virtualbox/amd64/vagrant.box' }}
-          KITCHEN_WINDOWS_BOX_SHA256: ${{ vars.KITCHEN_WINDOWS_BOX_SHA256 || 'a85862d5d7541785e9ace7ff33498865f2ea035b79c5cce72aabf980c7c26153' }}
+          KITCHEN_WINDOWS_BOX_URL: ${{ vars.KITCHEN_WINDOWS_BOX_URL || 'https://vagrantcloud.com/gusztavvargadr/boxes/windows-server-2022-standard/versions/2607.0.0/providers/virtualbox/amd64/vagrant.box' }}
+          KITCHEN_WINDOWS_BOX_SHA256: ${{ vars.KITCHEN_WINDOWS_BOX_SHA256 || '3fa63a1d7dd6ff40e679ed0e968613a7da5b280ecef264e53edd3e0f514636d9' }}
           KITCHEN_WINDOWS_BOX_ARCH: amd64
           KITCHEN_WINRM_USERNAME: ${{ secrets.KITCHEN_WINRM_USERNAME || 'vagrant' }}
           KITCHEN_WINRM_PASSWORD: ${{ secrets.KITCHEN_WINRM_PASSWORD || 'vagrant' }}

@@ -129,11 +129,11 @@ the VM before changing the configured transport or guest listener port.
 
 On trusted branch pushes, GitHub Actions checks hardware virtualisation and
 starts a probe VM on hosted Ubuntu x86-64 before downloading the
-[Windows 11 amd64 VirtualBox box](https://vagrantcloud.com/gusztavvargadr/boxes/windows-11/versions/2607.1.0/providers/virtualbox/amd64/vagrant.box).
+[Windows Server 2022 amd64 VirtualBox box](https://vagrantcloud.com/gusztavvargadr/boxes/windows-server-2022-standard/versions/2607.0.0/providers/virtualbox/amd64/vagrant.box).
 The catalogue SHA-256 is:
 
 ```text
-a85862d5d7541785e9ace7ff33498865f2ea035b79c5cce72aabf980c7c26153
+3fa63a1d7dd6ff40e679ed0e968613a7da5b280ecef264e53edd3e0f514636d9
 ```
 
 The workflow uses the publisher's public test account on an ephemeral runner.
