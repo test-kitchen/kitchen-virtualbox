@@ -28,9 +28,36 @@ VBoxManage --version
 config_dir=$(cd -- "$(dirname -- "$0")" && pwd)
 export BUNDLE_GEMFILE="$config_dir/../../Gemfile"
 scratch=$(mktemp -d)
+diagnose_guest() {
+  local uuid info endpoint
+  uuid=$(sed -n 's/^virtualbox_uuid: //p' .kitchen/smoke-windows.yml 2>/dev/null)
+  if [[ ! $uuid =~ ^[[:xdigit:]-]{36}$ ]]; then
+    return
+  fi
+  info=$(VBoxManage showvminfo "$uuid" --machinereadable)
+  printf '%s\n' "$info" | grep -E '^(VMState|ostype|nic1|nictype1|Forwarding\([0-9]+\))=' || true
+  VBoxManage guestproperty get "$uuid" /VirtualBox/GuestInfo/OS/Product || true
+  VBoxManage guestproperty get "$uuid" /VirtualBox/GuestInfo/Net/0/V4/IP || true
+  endpoint=$(sed -nE 's/^Forwarding\([0-9]+\)="kitchen-winrm,tcp,127\.0\.0\.1,([0-9]+),,[0-9]+"/\1/p' <<< "$info")
+  if [[ $endpoint =~ ^[0-9]+$ ]]; then
+    curl --noproxy '*' --max-time 5 -sS -o /dev/null -w 'WinRM HTTP status: %{http_code}\n' \
+      "http://127.0.0.1:$endpoint/wsman" || true
+  fi
+  printf '%s\n' "$KITCHEN_WINRM_PASSWORD" > diagnostic-password
+  VBoxManage guestcontrol "$uuid" run --username "$KITCHEN_WINRM_USERNAME" \
+    --passwordfile "$scratch/diagnostic-password" --timeout 15000 \
+    --exe 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -- \
+    powershell.exe -NoProfile -Command 'Get-Service WinRM; winrm enumerate winrm/config/listener' || true
+  rm -f diagnostic-password
+}
+
 cleanup() {
   result=$?
   trap - EXIT
+  if ((result != 0)); then
+    grep -h 'ERROR.*Class:' .kitchen/logs/smoke-windows.log 2>/dev/null || true
+    diagnose_guest || true
+  fi
   cleanup_failed=0
   if [[ -d .kitchen ]] && ! bundle exec kitchen destroy; then
     echo "Guest cleanup failed. Kitchen state remains in $scratch." >&2
