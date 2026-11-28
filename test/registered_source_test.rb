@@ -185,9 +185,11 @@ class RegisteredSourceTest < Minitest::Test
     clone["config"] = replacement
     File.write(@registry, JSON.generate(current))
 
-    output, status = kitchen("destroy")
-    refute status.success?, output
-    assert_match(/Could not verify the Kitchen-managed VirtualBox VM/, output)
+    %w{create destroy}.each do |action|
+      output, status = kitchen(action)
+      refute status.success?, output
+      assert_match(/Could not verify the Kitchen-managed VirtualBox VM/, output)
+    end
     assert_equal "running", registry.fetch(uuid).fetch("state")
     assert File.file?(original)
     assert File.file?(replacement)

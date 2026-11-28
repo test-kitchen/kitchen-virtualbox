@@ -90,8 +90,9 @@ module Kitchen
                else
                  registered_uuid(state)
                end
+        managed_vm_info(state) if uuid && state[:virtualbox_linked_clone] && !state[:virtualbox_restore_pending]
         unless uuid
-          if source && state.key?(:virtualbox_media_identities)
+          if source && (state.key?(:virtualbox_media_identities) || state[:virtualbox_linked_media])
             raise ActionFailed, "The registered VirtualBox clone is missing. Run kitchen destroy before recreating it."
           end
 
@@ -128,7 +129,7 @@ module Kitchen
 
         directory = vm_directory(state)
         uuid = registered_uuid(state)
-        verify_clone_destination(state, directory) unless uuid
+        verify_clone_destination(state, directory) unless uuid || state[:virtualbox_linked_media]
         managed_vm_info(state) if uuid && (state[:virtualbox_restore_pending] || state[:virtualbox_linked_clone])
         if uuid
           snapshots = vbox("snapshot", uuid, "list", "--machinereadable", returns: [0, 1]).strip
@@ -851,7 +852,6 @@ module Kitchen
 
       def verify_clone_destination(state, directory)
         return unless state[:virtualbox_uuid] == state[:virtualbox_token] && !state.key?(:virtualbox_media_identities)
-        return if state[:virtualbox_linked_media]
         return unless File.directory?(directory) && !Dir.empty?(directory)
 
         raise ActionFailed, "VirtualBox left files before registering the clone. Inspect and clear #{directory} before retrying."
