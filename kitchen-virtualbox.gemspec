@@ -19,5 +19,6 @@ Gem::Specification.new do |gem|
   gem.add_dependency "mixlib-shellout", ">= 3.0", "< 4.0"
   gem.add_dependency "rexml", "~> 3.4"
   gem.add_dependency "test-kitchen", "~> 4.2"
-  gem.add_development_dependency "minitest", "~> 6.0"
+  gem.add_development_dependency "minitest", ">= 5.0", "< 7.0"
+  gem.add_development_dependency "minitest-mock", "~> 5.27"
 end
