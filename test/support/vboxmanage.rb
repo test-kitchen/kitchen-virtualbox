@@ -21,6 +21,7 @@ when "list"
   end
 when "showvminfo"
   vm = registry.fetch(uuid)
+  puts %{name="#{vm.fetch("name")}"}
   puts %{UUID="#{uuid}"}
   puts %{VMState="#{vm.fetch("state")}"}
   puts %{"SATA Controller-ImageUUID-0-0"="#{uuid}"} if vm["linked_snapshot"]

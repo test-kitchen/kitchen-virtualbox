@@ -98,6 +98,7 @@ module Kitchen
           reset_missing_vm(state) if state[:virtualbox_uuid] && !source
           uuid = source ? clone_vm(source, snapshot, state) : import_vm(state)
         end
+        state[:virtualbox_media_identities] ||= {} if state[:virtualbox_linked_clone]
         unless state.key?(:virtualbox_media_identities) || state[:virtualbox_restore_pending]
           directory = File.realpath(vm_directory(state))
           paths = storage_slots(vm_info(uuid)).values
@@ -108,7 +109,7 @@ module Kitchen
             [id.to_sym, identity] if identity
           end.to_h
         end
-        record_linked_clone_media(uuid, state) if state[:virtualbox_linked_clone]
+        require_linked_clone_media(state) if state[:virtualbox_linked_clone]
         state[:virtualbox_uuid] = uuid
         checkpoint(state) unless state[:virtualbox_restore_pending]
         attach_blank_disk(uuid, state, size) if size && !state[:virtualbox_restore_pending]
@@ -128,7 +129,7 @@ module Kitchen
         directory = vm_directory(state)
         uuid = registered_uuid(state)
         verify_clone_destination(state, directory) unless uuid
-        managed_vm_info(state) if uuid && state[:virtualbox_restore_pending]
+        managed_vm_info(state) if uuid && (state[:virtualbox_restore_pending] || state[:virtualbox_linked_clone])
         if uuid
           snapshots = vbox("snapshot", uuid, "list", "--machinereadable", returns: [0, 1]).strip
           unless snapshots == "This machine does not have any snapshots"
@@ -136,7 +137,7 @@ module Kitchen
           end
 
           if state[:virtualbox_linked_clone]
-            record_linked_clone_media(uuid, state)
+            require_linked_clone_media(state)
             record_linked_clone_artifacts(uuid, state) unless state.key?(:virtualbox_linked_artifacts)
             disks = hard_disks
             state.fetch(:virtualbox_linked_media).each do |chain, identity|
@@ -580,7 +581,13 @@ module Kitchen
         nil
       end
 
-      def record_linked_clone_media(uuid, state)
+      def require_linked_clone_media(state)
+        return if state[:virtualbox_linked_media]
+
+        raise ActionFailed, "Cannot verify the disks created by this linked clone. Inspect the VM and its media before retrying."
+      end
+
+      def record_linked_clone_media(state)
         return if state[:virtualbox_linked_media]
 
         existing = state[:virtualbox_existing_disks]
@@ -588,7 +595,7 @@ module Kitchen
 
         directory = vm_directory(state)
         disks = hard_disks
-        info = vm_info(uuid)
+        info = managed_vm_info(state)
         image_ids = info.filter_map { |key, id| id.downcase if /-ImageUUID-\d+-\d+"?\z/.match?(key) && id }
         owned = (image_ids.uniq & disks.keys) - existing
         raise ActionFailed, "VirtualBox did not report a linked clone disk" if owned.empty?
@@ -847,6 +854,7 @@ module Kitchen
 
       def verify_clone_destination(state, directory)
         return unless state[:virtualbox_uuid] == state[:virtualbox_token] && !state.key?(:virtualbox_media_identities)
+        return if state[:virtualbox_linked_media]
         return unless File.directory?(directory) && !Dir.empty?(directory)
 
         raise ActionFailed, "VirtualBox left files before registering the clone. Inspect and clear #{directory} before retrying."
@@ -858,7 +866,7 @@ module Kitchen
         state[:virtualbox_uuid] = clone_uuid
         state[:virtualbox_clone_request] ||= [source, snapshot]
         state[:virtualbox_linked_clone] = !snapshot.nil?
-        state[:virtualbox_existing_disks] ||= hard_disks.keys if snapshot
+        state[:virtualbox_existing_disks] = hard_disks.keys if snapshot
         checkpoint(state)
         directory = vm_directory(state)
         verify_clone_destination(state, directory)
@@ -870,10 +878,19 @@ module Kitchen
         rescue ActionFailed => e
           raise unless snapshot
 
+          if (registered = registered_uuid(state))
+            record_linked_clone_media(state)
+            record_linked_clone_artifacts(registered, state)
+          end
           raise ActionFailed, "Could not link VirtualBox snapshot #{snapshot.inspect} on #{source.inspect}. " \
             "Choose an existing snapshot taken while the source was powered off. #{e.message}"
         end
-        registered_uuid(state) || raise(ActionFailed, "VirtualBox did not register #{state[:virtualbox_name]}")
+        registered = registered_uuid(state) || raise(ActionFailed, "VirtualBox did not register #{state[:virtualbox_name]}")
+        if snapshot
+          record_linked_clone_media(state)
+          record_linked_clone_artifacts(registered, state)
+        end
+        registered
       end
 
       def import_vm(state)

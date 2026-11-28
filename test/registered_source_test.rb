@@ -162,6 +162,25 @@ class RegisteredSourceTest < Minitest::Test
     refute File.exist?(File.join(@root, ".kitchen", "virtualbox-#{uuid}"))
   end
 
+  def test_destroy_refuses_a_linked_vm_moved_outside_its_instance_directory
+    configure_linked_clone
+    assert_kitchen "create"
+    current = registry
+    uuid, clone = current.find { |id, _| id != SOURCE }
+    original = clone.fetch("config")
+    replacement = File.join(@root, "replacement.vbox")
+    FileUtils.cp(original, replacement)
+    clone["config"] = replacement
+    File.write(@registry, JSON.generate(current))
+
+    output, status = kitchen("destroy")
+    refute status.success?, output
+    assert_match(/Could not verify the Kitchen-managed VirtualBox VM/, output)
+    assert_equal "running", registry.fetch(uuid).fetch("state")
+    assert File.file?(original)
+    assert File.file?(replacement)
+  end
+
   def test_destroy_preserves_a_replacement_clone_configuration
     configure_linked_clone
     assert_kitchen "create"
