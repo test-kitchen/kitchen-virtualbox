@@ -7,10 +7,6 @@ driver:
 
 transport:
   name: winrm
-<% if ENV.key?("KITCHEN_WINRM_PROBE") %>
-  max_wait_until_ready: 6
-  connection_retries: 0
-<% end %>
   username: <%= ENV.fetch("KITCHEN_WINRM_USERNAME").to_json %>
   password: <%= ENV.fetch("KITCHEN_WINRM_PASSWORD").to_json %>
   winrm_transport: <%= ENV.fetch("KITCHEN_WINRM_TRANSPORT", "negotiate").to_json %>

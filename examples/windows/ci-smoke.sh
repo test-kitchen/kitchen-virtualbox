@@ -116,18 +116,19 @@ if ! bundle exec kitchen create; then
   bundle exec kitchen create
   [[ $(guest_uuid) == "$original_uuid" ]]
 fi
-wrong_password=$(ruby -rsecurerandom -e 'print SecureRandom.hex(24)')
-if KITCHEN_WINRM_PROBE=1 KITCHEN_WINRM_PASSWORD="$wrong_password" bundle exec kitchen exec \
-  -c 'Write-Output unexpected' > rejection.log 2>&1; then
-  echo 'WinRM accepted an incorrect password.' >&2
-  exit 1
-fi
-if ! grep -Eqi '401|Unauthorized|WinRMAuthorizationError' rejection.log; then
-  echo 'The incorrect-password probe failed before WinRM rejected authentication.' >&2
-  exit 1
-fi
-echo 'WinRM rejected the incorrect password.'
-
 bundle exec kitchen converge
 bundle exec kitchen verify
+
+port=$(VBoxManage showvminfo "$(guest_uuid)" --machinereadable | forwarded_port)
+[[ $port =~ ^[0-9]+$ ]]
+wrong_password=$(ruby -rsecurerandom -e 'print SecureRandom.hex(24)')
+status=$(curl --noproxy '*' --max-time 10 --silent --show-error \
+  --ntlm --user "$KITCHEN_WINRM_USERNAME:$wrong_password" \
+  --header 'Content-Type: application/soap+xml;charset=UTF-8' --data-binary '' \
+  --output /dev/null --write-out '%{http_code}' "http://127.0.0.1:$port/wsman")
+if [[ $status != 401 ]]; then
+  echo "Expected HTTP 401 from WinRM for an incorrect password, got $status." >&2
+  exit 1
+fi
+echo 'WinRM rejected the incorrect password with HTTP 401.'
 # The EXIT trap always destroys the Kitchen instance and propagates cleanup failures.
