@@ -666,6 +666,7 @@ module Kitchen
             vbox("modifyvm", uuid, "--nat-pf1", "delete", existing_rule.split(",").first)
           end
           options = ["--nic1", "nat", "--nat-pf1", "#{rule_prefix}#{state[:port]},,#{guest_port}"]
+          options.push("--vrde", "off", "--nat-localhostreachable1", "off") if winrm
           options.push("--nat-pf1", forward_rule) if forward_rule
           vbox("modifyvm", uuid, *options)
           if private_network

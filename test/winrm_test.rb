@@ -35,6 +35,10 @@ Dir.mktmpdir("kitchen-virtualbox-lifecycle") do |root|
       if rule == "delete" && ARGV.last == "image-rule"
         File.write("removed-image-rule", "")
       else
+        if "#{rule_name}" == "kitchen-winrm"
+          abort "Remote display was not disabled" unless ARGV.each_cons(2).include?(["--vrde", "off"])
+          abort "Host loopback was left reachable" unless ARGV.each_cons(2).include?(["--nat-localhostreachable1", "off"])
+        end
         abort "Unexpected forwarding rule: \#{rule}" unless /\\A#{rule_name},tcp,127\\.0\\.0\\.1,\\d+,,#{listener_port}\\z/.match?(rule)
         File.write("forwarding", rule)
       end
