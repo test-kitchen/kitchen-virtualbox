@@ -84,8 +84,17 @@ trap 'exit 143' TERM
 cd "$scratch"
 cp "$config_dir/kitchen.yml" .
 export KITCHEN_SMOKE_EXPECT_ARCH="$windows_arch"
-curl --fail --silent --show-error --location --max-redirs 5 --retry 2 \
-  --proto '=https' --proto-redir '=https' --output guest.box "$KITCHEN_WINDOWS_BOX_URL"
+for attempt in 1 2 3; do
+  if curl --fail --silent --show-error --location --max-redirs 5 --continue-at - \
+    --proto '=https' --proto-redir '=https' --output guest.box "$KITCHEN_WINDOWS_BOX_URL"; then
+    break
+  fi
+  if ((attempt == 3)); then
+    echo 'Could not download the complete Windows box.' >&2
+    exit 1
+  fi
+  sleep 5
+done
 printf '%s  guest.box\n' "$KITCHEN_WINDOWS_BOX_SHA256" | shasum --algorithm 256 --check
 # BSD tar accepts the archive member with or without the leading ./.
 archive_tar=tar
