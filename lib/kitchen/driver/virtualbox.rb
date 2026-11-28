@@ -112,8 +112,8 @@ module Kitchen
         require_linked_clone_media(state) if state[:virtualbox_linked_clone]
         state[:virtualbox_uuid] = uuid
         checkpoint(state) unless state[:virtualbox_restore_pending]
-        attach_blank_disk(uuid, state, size) if size && !state[:virtualbox_restore_pending]
         with_linked_clone_artifacts(uuid, state) do
+          attach_blank_disk(uuid, state, size) if size && !state[:virtualbox_restore_pending]
           ensure_running(uuid, state, forward_ports, private_network, private_address, folders)
         end
         configure_ssh(uuid, state)
@@ -587,7 +587,7 @@ module Kitchen
         raise ActionFailed, "Cannot verify the disks created by this linked clone. Inspect the VM and its media before retrying."
       end
 
-      def record_linked_clone_media(state)
+      def record_linked_clone_media(state, expected_disks)
         return if state[:virtualbox_linked_media]
 
         existing = state[:virtualbox_existing_disks]
@@ -596,14 +596,11 @@ module Kitchen
         directory = vm_directory(state)
         disks = hard_disks
         info = managed_vm_info(state)
-        image_ids = info.filter_map { |key, id| id.downcase if /-ImageUUID-\d+-\d+"?\z/.match?(key) && id }
-        owned = (image_ids.uniq & disks.keys) - existing
-        raise ActionFailed, "VirtualBox did not report a linked clone disk" if owned.empty?
-
-        state[:virtualbox_linked_media] = owned.map do |id|
-          path, parent = disks.fetch(id)
-          unless inside_directory?(path, directory) && parent != "base"
-            raise ActionFailed, "VirtualBox disk #{id} is outside the linked clone directory or has no parent"
+        state[:virtualbox_linked_media] = expected_disks.map do |(controller, port, device), expected_parent|
+          id = info[%Q{"#{controller}-ImageUUID-#{port}-#{device}"}]&.downcase
+          path, parent = disks[id]
+          unless id && !existing.include?(id) && inside_directory?(path, directory) && parent == expected_parent
+            raise ActionFailed, "Cannot verify the linked clone disk for #{controller} port #{port}, device #{device}"
           end
 
           chain = linked_parent_chain(id, disks)
@@ -860,8 +857,47 @@ module Kitchen
         raise ActionFailed, "VirtualBox left files before registering the clone. Inspect and clear #{directory} before retrying."
       end
 
+      def linked_source_snapshot(source_uuid, requested)
+        path = vm_info(source_uuid).fetch("CfgFile")
+        settings = REXML::Document.new(File.binread(path))
+        id = requested.delete_prefix("{").delete_suffix("}").downcase
+        snapshots = settings.get_elements("//Snapshot")
+        matches = if UUID_PATTERN.match?(id)
+                    snapshots.select { |entry| entry.attributes["uuid"]&.casecmp?("{#{id}}") }
+                  else
+                    snapshots.select { |entry| entry.attributes["name"] == requested }
+                  end
+        unless matches.one?
+          raise ActionFailed, "Select an existing, unique VirtualBox source snapshot by name or UUID"
+        end
+
+        snapshot = matches.first
+        raise ActionFailed, "Take the VirtualBox snapshot while the guest is powered off" if snapshot.attributes["stateFile"]
+
+        snapshot_id = snapshot.attributes["uuid"].to_s.delete_prefix("{").delete_suffix("}").downcase
+        disks = snapshot.get_elements("Hardware/StorageControllers/StorageController/AttachedDevice").filter_map do |device|
+          next unless device.attributes["type"] == "HardDisk"
+
+          slot = [device.parent.attributes["name"], device.attributes["port"], device.attributes["device"]]
+          disk = device.elements["Image"]&.attributes&.[]("uuid").to_s.delete_prefix("{").delete_suffix("}").downcase
+          unless slot.none?(&:nil?) && UUID_PATTERN.match?(disk)
+            raise ActionFailed, "Could not verify VirtualBox source snapshot disk slots"
+          end
+
+          [slot, disk]
+        end
+        if !UUID_PATTERN.match?(snapshot_id) || disks.empty? || disks.to_h.size != disks.size
+          raise ActionFailed, "Could not verify VirtualBox source snapshot disk slots"
+        end
+
+        [snapshot_id, disks.to_h]
+      rescue REXML::ParseException, SystemCallError, KeyError
+        raise ActionFailed, "Could not read VirtualBox source snapshot settings"
+      end
+
       def clone_vm(source, snapshot, state)
         source_uuid = powered_off_source_uuid(source)
+        snapshot_id, expected_disks = linked_source_snapshot(source_uuid, snapshot) if snapshot
         clone_uuid = state.fetch(:virtualbox_token)
         state[:virtualbox_uuid] = clone_uuid
         state[:virtualbox_clone_request] ||= [source, snapshot]
@@ -871,7 +907,7 @@ module Kitchen
         directory = vm_directory(state)
         verify_clone_destination(state, directory)
         FileUtils.mkdir_p(directory, mode: 0o700)
-        clone_options = snapshot ? ["--options=Link", "--snapshot=#{snapshot}"] : []
+        clone_options = snapshot ? ["--options=Link", "--snapshot=#{snapshot_id}"] : []
         begin
           vbox("clonevm", source_uuid, "--mode", "machine", "--name", state.fetch(:virtualbox_name),
             "--uuid", clone_uuid, "--basefolder", directory, "--register", *clone_options)
@@ -879,7 +915,7 @@ module Kitchen
           raise unless snapshot
 
           if (registered = registered_uuid(state))
-            record_linked_clone_media(state)
+            record_linked_clone_media(state, expected_disks)
             record_linked_clone_artifacts(registered, state)
           end
           raise ActionFailed, "Could not link VirtualBox snapshot #{snapshot.inspect} on #{source.inspect}. " \
@@ -887,7 +923,7 @@ module Kitchen
         end
         registered = registered_uuid(state) || raise(ActionFailed, "VirtualBox did not register #{state[:virtualbox_name]}")
         if snapshot
-          record_linked_clone_media(state)
+          record_linked_clone_media(state, expected_disks)
           record_linked_clone_artifacts(registered, state)
         end
         registered

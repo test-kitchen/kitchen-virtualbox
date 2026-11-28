@@ -60,7 +60,7 @@ when "clonevm"
   registry[clone_uuid] = registry.fetch(uuid).merge("name" => name, "source" => uuid)
   if (snapshot = registry.fetch(uuid)["snapshot"])
     abort "expected a linked clone of the explicit snapshot" unless
-      options.include?("--options=Link") && options.include?("--snapshot=#{snapshot}")
+      options.include?("--options=Link") && options.include?("--snapshot=#{registry.fetch(uuid).fetch("snapshot_uuid")}")
     registry[clone_uuid]["linked_snapshot"] = snapshot
     directory = File.realpath(options.fetch(options.index("--basefolder") + 1))
     clone_disk = File.join(directory, "clone.vmdk")

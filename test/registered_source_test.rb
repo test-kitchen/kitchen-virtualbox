@@ -148,6 +148,18 @@ class RegisteredSourceTest < Minitest::Test
     assert_match(/Run kitchen destroy before recreating/, output)
   end
 
+  def test_create_refuses_an_ambiguous_snapshot_name
+    source = configure_linked_clone
+    config = source.fetch("config")
+    second = '<Snapshot uuid="{bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb}" name="clean template"/>'
+    File.write(config, File.read(config).sub("</Machine>", "#{second}</Machine>"))
+
+    output, status = kitchen("create")
+    refute status.success?, output
+    assert_match(/Select an existing, unique VirtualBox source snapshot/, output)
+    assert_equal({ SOURCE => source }, registry)
+  end
+
   def test_destroy_cleans_up_a_linked_clone_after_failed_creation
     source = configure_linked_clone
     File.write(File.join(@root, "fail_clone_once"), "")
@@ -337,7 +349,21 @@ class RegisteredSourceTest < Minitest::Test
     File.write(@configuration, File.read(@configuration).sub(
       "source_vm: Disposable source", "source_vm: Disposable source\n  source_snapshot: clean template"
     ))
-    source = registry.fetch(SOURCE).merge("snapshot" => "clean template", "nic3" => "hostonly")
+    source_config = File.join(@root, "source.vbox")
+    snapshot_uuid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    File.write(source_config, <<~XML)
+      <VirtualBox xmlns="http://www.virtualbox.org/">
+        <Machine>
+          <Snapshot uuid="{#{snapshot_uuid}}" name="clean template">
+            <Hardware><StorageControllers><StorageController name="SATA Controller">
+              <AttachedDevice type="HardDisk" port="0" device="0"><Image uuid="{#{SOURCE}}"/></AttachedDevice>
+            </StorageController></StorageControllers></Hardware>
+          </Snapshot>
+        </Machine>
+      </VirtualBox>
+    XML
+    source = registry.fetch(SOURCE).merge("snapshot" => "clean template", "snapshot_uuid" => snapshot_uuid,
+      "config" => source_config, "nic3" => "hostonly")
     File.write(@registry, JSON.generate(SOURCE => source))
     source_disk = File.join(@root, "source.vmdk")
     File.write(source_disk, "")
