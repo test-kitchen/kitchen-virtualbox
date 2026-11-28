@@ -5,7 +5,16 @@ name: Live Windows WinRM
   workflow_dispatch:
   push:
     branches:
+      - main
       - codex/virtualbox-winrm
+    paths:
+      - '.github/workflows/windows-winrm.yml'
+      - 'examples/windows/**'
+      - 'lib/**'
+      - 'exe/**'
+      - 'Gemfile*'
+      - '*.gemspec'
+      - 'Rakefile'
 
 permissions:
   contents: read
@@ -14,7 +23,10 @@ jobs:
   smoke:
     if: >-
       github.repository == 'test-kitchen/kitchen-virtualbox' &&
-      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/codex/virtualbox-winrm')
+      (github.ref == 'refs/heads/main' ||
+       (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/')) ||
+       (github.event_name == 'push' && github.ref == 'refs/heads/codex/virtualbox-winrm' &&
+        contains(github.event.head_commit.message, '[winrm-smoke]')))
     timeout-minutes: 90
     strategy:
       fail-fast: false

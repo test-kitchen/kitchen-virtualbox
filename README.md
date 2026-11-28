@@ -127,8 +127,14 @@ the VM before changing the configured transport or guest listener port.
 
 ### Live Windows CI
 
-On trusted branch pushes, GitHub Actions checks hardware virtualisation and
-starts a probe VM on hosted Ubuntu x86-64 before downloading the
+GitHub Actions runs the live smoke on pushes to `main` that change the Windows
+example, driver, runtime dependencies or live workflow. For a pull request,
+use **Run workflow** and select a branch in the upstream repository. While
+the workflow is being introduced, a matching push to `codex/virtualbox-winrm`
+with `[winrm-smoke]` in its head commit message also opts in.
+
+The job checks hardware virtualisation and starts a probe VM on hosted Ubuntu
+x86-64 before downloading the
 [Windows Server 2022 amd64 VirtualBox box](https://vagrantcloud.com/gusztavvargadr/boxes/windows-server-2022-standard/versions/2607.0.0/providers/virtualbox/amd64/vagrant.box).
 The catalogue SHA-256 is:
 
