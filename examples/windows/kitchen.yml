@@ -22,9 +22,10 @@ transport:
 provisioner:
   name: shell
   command: >-
-<% if ENV.key?("KITCHEN_SMOKE_EXPECT_ARM64") %>
-    if ($env:PROCESSOR_ARCHITECTURE -ne "ARM64") { throw "Expected Windows ARM64" };
-    Write-Output "Windows guest architecture: ARM64";
+<% if ENV.key?("KITCHEN_SMOKE_EXPECT_ARCH") %>
+    if ($env:PROCESSOR_ARCHITECTURE -ne <%= ENV.fetch("KITCHEN_SMOKE_EXPECT_ARCH").to_json %>) {
+    throw "Unexpected Windows guest architecture" };
+    Write-Output "Windows guest architecture: $env:PROCESSOR_ARCHITECTURE";
 <% end %>
     Set-Content -LiteralPath "$env:TEMP\kitchen-virtualbox-smoke.txt"
     -Value "converged" -ErrorAction Stop

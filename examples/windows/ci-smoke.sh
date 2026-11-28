@@ -2,8 +2,14 @@
 set -euo pipefail
 umask 077
 
-if [[ $(uname -sm) != 'Darwin arm64' ]]; then
-  echo 'The Windows ARM64 smoke test requires an Apple silicon Mac.' >&2
+case "$(uname -m)" in
+  x86_64) host_arch=amd64; windows_arch=AMD64 ;;
+  arm64|aarch64) host_arch=arm64; windows_arch=ARM64 ;;
+  *) echo 'The Windows smoke test requires x86-64 or ARM64.' >&2; exit 1 ;;
+esac
+: "${KITCHEN_WINDOWS_BOX_ARCH:=$host_arch}"
+if [[ $KITCHEN_WINDOWS_BOX_ARCH != "$host_arch" ]]; then
+  echo 'The box and host architectures must match.' >&2
   exit 1
 fi
 
@@ -42,14 +48,18 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 cd "$scratch"
 cp "$config_dir/kitchen.yml" .
-export KITCHEN_SMOKE_EXPECT_ARM64=1
+export KITCHEN_SMOKE_EXPECT_ARCH="$windows_arch"
 curl --fail --silent --show-error --location --max-redirs 5 --retry 2 \
   --proto '=https' --proto-redir '=https' --output guest.box "$KITCHEN_WINDOWS_BOX_URL"
 printf '%s  guest.box\n' "$KITCHEN_WINDOWS_BOX_SHA256" | shasum --algorithm 256 --check
 # BSD tar accepts the archive member with or without the leading ./.
-tar --fast-read -xOf guest.box metadata.json | ruby -rjson -e \
+archive_tar=tar
+if command -v bsdtar >/dev/null; then
+  archive_tar=bsdtar
+fi
+"$archive_tar" -xOf guest.box metadata.json | ruby -rjson -e \
   'meta = JSON.parse(STDIN.read); abort "Unexpected box provider or architecture" unless
-    meta.fetch("provider") == ARGV.fetch(0) && meta.fetch("architecture", "arm64") == "arm64"' virtualbox
+    meta.fetch("provider") == "virtualbox" && meta.fetch("architecture") == ARGV.fetch(0)' "$host_arch"
 
 export KITCHEN_VIRTUALBOX_WINDOWS_BOX="$scratch/guest.box"
 
