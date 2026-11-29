@@ -49,9 +49,17 @@ class BlankDiskTest < Minitest::Test
     output, status = kitchen("create")
     refute status.success?, output
     assert_match(/simulated attach failure/, output)
+    inventory_path = File.join(@root, "media.json")
+    inventory = JSON.parse(File.read(inventory_path))
+    disk = inventory.values.find { |path| path.include?("test-disk-") }
+    assert File.file?(disk)
+
     assert_kitchen "create"
-    assert_equal "512", File.read(registry.fetch("disks").fetch("Storage-2-0"))
+    assert_equal disk, registry.fetch("disks").fetch("Storage-2-0")
+    assert_equal inventory, JSON.parse(File.read(inventory_path))
+
     assert_kitchen "destroy"
+    refute File.exist?(disk)
   end
 
   def test_destroy_preserves_an_unrelated_disk_inside_the_instance_directory
