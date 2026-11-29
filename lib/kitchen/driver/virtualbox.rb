@@ -16,6 +16,7 @@ require "socket" unless defined?(Socket)
 require "tempfile" unless defined?(Tempfile)
 require "time" unless defined?(Time.zone_offset)
 require "tmpdir" unless defined?(Dir.mktmpdir)
+require_relative "virtualbox/owned_media"
 require_relative "virtualbox/package"
 
 module Kitchen
@@ -48,6 +49,7 @@ module Kitchen
       private_constant :MANAGED_SHARE_NAME_PATTERN
 
       include Box::Source
+      include VirtualboxOwnedMedia
       include VirtualboxPackage
 
       module RestoreTransportGuard
@@ -103,17 +105,7 @@ module Kitchen
           reset_missing_vm(state) if state[:virtualbox_uuid] && !source
           uuid = source ? clone_vm(source, snapshot, state) : import_vm(state)
         end
-        state[:virtualbox_media_identities] ||= {} if state[:virtualbox_linked_clone]
-        unless state.key?(:virtualbox_media_identities) || state[:virtualbox_restore_pending]
-          directory = File.realpath(vm_directory(state))
-          paths = storage_slots(vm_info(uuid)).values
-          state[:virtualbox_media_identities] = registered_disks.filter_map do |id, path|
-            next unless paths.include?(path) && path.start_with?("#{directory}/")
-
-            identity = disk_identity(path)
-            [id.to_sym, identity] if identity
-          end.to_h
-        end
+        record_base_disk_identities(uuid, state)
         require_linked_clone_media(state) if state[:virtualbox_linked_clone]
         state[:virtualbox_uuid] = uuid
         checkpoint(state) unless state[:virtualbox_restore_pending]
@@ -144,10 +136,7 @@ module Kitchen
           if state[:virtualbox_linked_clone]
             require_linked_clone_media(state)
             record_linked_clone_artifacts(uuid, state) unless state.key?(:virtualbox_linked_artifacts)
-            disks = hard_disks
-            state.fetch(:virtualbox_linked_media).each do |chain, identity|
-              verify_linked_disk(chain, identity, directory, disks)
-            end
+            verify_linked_clone_media(directory, state)
             state[:virtualbox_destroying] = true
             checkpoint(state)
           end
@@ -172,7 +161,10 @@ module Kitchen
           end
         end
         clean_owned_media(state)
-        close_linked_clone_media(directory, state) if state[:virtualbox_linked_clone]
+        if state[:virtualbox_linked_clone] && state[:virtualbox_linked_media]
+          close_linked_clone_media(directory, state)
+          remove_linked_clone_artifacts(directory, state) if File.directory?(directory)
+        end
         FileUtils.rm_f(File.join(directory, "ssh_key"))
         invalidate_key_history(state)
         Dir.rmdir(directory) if File.directory?(directory) && Dir.empty?(directory)
@@ -226,129 +218,6 @@ module Kitchen
       end
 
       private
-
-      def attach_blank_disk(uuid, state, size)
-        unless state[:virtualbox_media_identities]
-          raise ActionFailed, "Recreate the VirtualBox instance before enabling driver.disk_size_mib"
-        end
-
-        info = vm_info(uuid)
-        id = state[:virtualbox_blank_disk_uuid]
-        if state[:virtualbox_disk_size_mib] && state[:virtualbox_disk_size_mib] != size
-          raise ActionFailed, "Destroy the VirtualBox instance before changing driver.disk_size_mib"
-        end
-
-        if id
-          path = verified_owned_disks(state)[id]
-          raise ActionFailed, "Cannot verify the VirtualBox blank disk identity" unless path
-
-          return if storage_slots(info).value?(path)
-        end
-
-        unless info.fetch("VMState") == "poweroff"
-          raise ActionFailed, "Power off the VirtualBox instance before attaching a blank test disk"
-        end
-
-        controller, port, device = ensure_free_disk_slot(uuid, info)
-        unless id
-          path = File.join(File.realpath(vm_directory(state)), "test-disk-#{SecureRandom.uuid}.vdi")
-          vbox("createmedium", "disk", "--filename", path, "--size", size.to_s, "--format", "VDI")
-          id = registered_disks.key(path)
-          identity = disk_identity(path)
-          raise ActionFailed, "VirtualBox did not report the new blank disk identity" unless id && identity
-
-          state[:virtualbox_media_identities][id.to_sym] = identity
-          state[:virtualbox_blank_disk_uuid] = id
-          state[:virtualbox_disk_size_mib] = size
-          checkpoint(state)
-        end
-        vbox("storageattach", uuid, "--storagectl", controller, "--port", port, "--device", device,
-          "--type", "hdd", "--medium", id)
-      end
-
-      def ensure_free_disk_slot(uuid, info)
-        slots = storage_slots(info)
-        expandable = nil
-        info.each_key do |key|
-          next unless (match = /\Astoragecontrollername(\d+)\z/.match(key))
-
-          index = match[1]
-          type = info["storagecontrollertype#{index}"]
-          next if %w{I82078 USB}.include?(type)
-
-          name = info.fetch(key)
-          devices = %w{PIIX3 PIIX4 ICH6}.include?(type) ? %w{0 1} : ["0"]
-          port_count = Integer(info.fetch("storagecontrollerportcount#{index}"))
-          max_ports = Integer(info.fetch("storagecontrollermaxportcount#{index}", port_count))
-          expandable ||= [name, port_count] if port_count < max_ports
-          port_count.times do |port|
-            devices.each do |device|
-              medium = slots[[name, port.to_s, device]]
-              return [name, port.to_s, device] if medium.nil? || medium == "none"
-            end
-          end
-        end
-        if expandable
-          name, port = expandable
-          vbox("storagectl", uuid, "--name", name, "--portcount", (port + 1).to_s)
-          return [name, port.to_s, "0"]
-        end
-
-        raise ActionFailed, "VirtualBox VM has no free disk slot for driver.disk_size_mib"
-      end
-
-      def storage_slots(info)
-        controllers = info.filter_map { |key, value| value if /\Astoragecontrollername\d+\z/.match?(key) }
-        info.each_with_object({}) do |(key, value), slots|
-          match = /\A"(.+)-(\d+)-(\d+)"\z/.match(key)
-          slots[match.captures] = value if match && controllers.include?(match[1])
-        end
-      end
-
-      def detach_unowned_media(uuid, info, state)
-        owned_disks = verified_owned_disks(state)
-        storage_slots(info).each do |(controller, port, device), medium|
-          next if %w{none emptydrive}.include?(medium)
-
-          id = info[%Q{"#{controller}-ImageUUID-#{port}-#{device}"}]
-          next if owned_disks[id] == medium
-
-          vbox("storageattach", uuid, "--storagectl", controller, "--port", port, "--device", device, "--medium", "none")
-        end
-      end
-
-      def clean_owned_media(state)
-        verified_owned_disks(state).each_key do |id|
-          vbox("closemedium", "disk", id, "--delete")
-        end
-      end
-
-      def registered_disks
-        vbox("list", "hdds").split(/\n\s*\n/).filter_map do |entry|
-          id = entry[/^UUID:[ \t]+([0-9a-f-]+)$/, 1]
-          path = entry[/^Location:[ \t]+(.+)$/, 1]
-          [id, path] if id && path && entry.match?(/^Parent UUID:[ \t]+base$/)
-        end.to_h
-      end
-
-      def verified_owned_disks(state)
-        identities = state[:virtualbox_media_identities] || {}
-        return {} if identities.empty?
-
-        registered_disks.select do |id, path|
-          identity = identities[id.to_sym]
-          identity && identity == disk_identity(path)
-        end
-      end
-
-      def disk_identity(path)
-        return unless File.realpath(path) == path
-
-        stat = File.stat(path)
-        [path, stat.dev, stat.ino] if stat.file?
-      rescue Errno::ENOENT, Errno::ENOTDIR
-        nil
-      end
 
       def reset_missing_vm(state)
         %i{virtualbox_token virtualbox_uuid virtualbox_owned_media virtualbox_media_identities
@@ -569,110 +438,13 @@ module Kitchen
         raise ActionFailed, "VirtualBox driver.box must point to a readable local .box archive: #{path}"
       end
 
-      def hard_disks
-        vbox("list", "hdds").split(/\n\s*\n/).to_h do |entry|
-          uuid = entry[/^UUID:[ \t]+([0-9a-f-]+)$/i, 1]
-          parent = entry[/^Parent UUID:[ \t]+(\S+)$/, 1]
-          location = entry[/^Location:[ \t]+(.+)$/, 1]
-          raise ActionFailed, "VirtualBox returned an incomplete hard disk record" unless uuid && parent && location
-
-          [uuid.downcase, [canonical_disk_path(location), parent.downcase, location]]
-        end
-      end
-
-      def canonical_disk_path(path)
+      def canonical_path(path)
         File.realpath(path)
       rescue SystemCallError
         nil
       end
 
-      def require_linked_clone_media(state)
-        return if state[:virtualbox_linked_media]
-
-        raise ActionFailed, "Cannot verify the disks created by this linked clone. Inspect the VM and its media before retrying."
-      end
-
-      def record_linked_clone_media(state, expected_disks)
-        return if state[:virtualbox_linked_media]
-
-        existing = state[:virtualbox_existing_disks]
-        raise ActionFailed, "VirtualBox linked clone state is missing its original disk inventory" unless existing
-
-        directory = vm_directory(state)
-        disks = hard_disks
-        info = managed_vm_info(state)
-        state[:virtualbox_linked_media] = expected_disks.map do |(controller, port, device), expected_parent|
-          id = info[%Q{"#{controller}-ImageUUID-#{port}-#{device}"}]&.downcase
-          path, parent = disks[id]
-          unless id && !existing.include?(id) && inside_directory?(path, directory) && parent == expected_parent
-            raise ActionFailed, "Cannot verify the linked clone disk for #{controller} port #{port}, device #{device}"
-          end
-
-          chain = linked_parent_chain(id, disks)
-          unless chain.drop(1).all? { |ancestor, _, _| existing.include?(ancestor) }
-            raise ActionFailed, "VirtualBox disk #{id} has an unexpected parent chain"
-          end
-
-          [chain, disk_file_identity(path)]
-        end
-        checkpoint(state)
-      end
-
-      def linked_parent_chain(id, disks)
-        chain = []
-        until id == "base"
-          path, parent = disks[id]
-          if !path || chain.any? { |ancestor, _, _| ancestor == id }
-            raise ActionFailed, "VirtualBox could not verify linked disk #{id} and its parent chain"
-          end
-
-          chain << [id, path, parent]
-          id = parent
-        end
-        chain
-      end
-
-      def detach_linked_clone_owned_disks(uuid, info, state)
-        owned_disks = verified_owned_disks(state)
-        storage_slots(info).each do |(controller, port, device), path|
-          id = info[%Q{"#{controller}-ImageUUID-#{port}-#{device}"}]
-          next unless owned_disks.key?(id) && owned_disks[id] == path
-
-          vbox("storageattach", uuid, "--storagectl", controller, "--port", port, "--device", device, "--medium", "none")
-        end
-      end
-
-      def close_linked_clone_media(directory, state)
-        owned = state[:virtualbox_linked_media]
-        return unless owned
-
-        owned.each do |chain, identity|
-          id, path, = chain.first
-          disks = hard_disks
-          next if !disks.key?(id) && !File.exist?(path) && !File.symlink?(path)
-
-          verify_linked_disk(chain, identity, directory, disks)
-          if disks.key?(id)
-            vbox("closemedium", "disk", id, "--delete")
-          else
-            # Unregistering can also close a medium. Only unlink the same file we recorded.
-            File.unlink(path)
-          end
-        end
-        remove_linked_clone_artifacts(directory, state) if File.directory?(directory)
-      end
-
-      def verify_linked_disk(chain, identity, directory, disks)
-        id, path, parent = chain.first
-        other_disk_at_path = disks.any? { |other, (location, _)| other != id && location == path }
-        current_chain = disks.key?(id) ? linked_parent_chain(id, disks) : [chain.first, *linked_parent_chain(parent, disks)]
-        unless inside_directory?(path, directory) && !other_disk_at_path && current_chain == chain &&
-            canonical_disk_path(path) == path && disk_file_identity(path) == identity
-          raise ActionFailed, "VirtualBox linked disk #{id} or its parent chain changed"
-        end
-      end
-
-      def disk_file_identity(path)
+      def file_identity(path)
         stat = File.stat(path)
         [stat.dev, stat.ino]
       end
@@ -700,25 +472,25 @@ module Kitchen
         if (config_file = info["CfgFile"])
           files.push(config_file, "#{config_file}-prev", config_file.sub(/\.vbox\z/, ".nvram"))
         end
-        if (logs = info["LogFldr"]) && inside_directory?(canonical_disk_path(logs), directory)
+        if (logs = info["LogFldr"]) && inside_directory?(canonical_path(logs), directory)
           files.concat(Dir.glob("VBox.log{,.[0-9]*}", base: logs).map { |name| File.join(logs, name) })
         end
 
         artifacts = Array(state[:virtualbox_linked_artifacts]).to_h
         files.each do |file|
-          path = canonical_disk_path(file)
+          path = canonical_path(file)
           next unless inside_directory?(path, directory) && File.file?(file) && !File.symlink?(file)
 
-          artifacts[path] ||= disk_file_identity(path)
+          artifacts[path] ||= file_identity(path)
           parent = File.dirname(path)
           while inside_directory?(parent, directory)
-            artifacts[parent] ||= disk_file_identity(parent)
+            artifacts[parent] ||= file_identity(parent)
             parent = File.dirname(parent)
           end
         end
         state.fetch(:virtualbox_linked_media).each do |chain, _|
           parent = File.dirname(chain.first[1])
-          artifacts[parent] = disk_file_identity(parent) if inside_directory?(parent, directory)
+          artifacts[parent] = file_identity(parent) if inside_directory?(parent, directory)
         end
         state[:virtualbox_linked_artifacts] = artifacts.to_a
         checkpoint(state)
@@ -727,12 +499,12 @@ module Kitchen
       def linked_config_artifacts(config_path, state)
         return [] unless config_path
 
-        canonical = canonical_disk_path(config_path)
+        canonical = canonical_path(config_path)
         return [] unless canonical
 
         config_paths = [canonical, "#{canonical}-prev"]
         Array(state[:virtualbox_linked_artifacts]).select do |path, identity|
-          config_paths.include?(path) && canonical_disk_path(path) == path && disk_file_identity(path) == identity
+          config_paths.include?(path) && canonical_path(path) == path && file_identity(path) == identity
         end
       end
 
@@ -741,9 +513,9 @@ module Kitchen
 
         artifacts = state.fetch(:virtualbox_linked_artifacts).to_h
         tracked.each do |path, identity|
-          next unless canonical_disk_path(path) == path && File.file?(path)
+          next unless canonical_path(path) == path && File.file?(path)
 
-          current = disk_file_identity(path)
+          current = file_identity(path)
           next if current == identity
 
           config = REXML::Document.new(File.binread(path))
@@ -758,11 +530,11 @@ module Kitchen
 
       def remove_linked_clone_artifacts(directory, state)
         artifacts = Array(state[:virtualbox_linked_artifacts])
-        registered = hard_disks.values.flat_map { |path, _, location| [path, location] }
+        registered = registered_disk_paths
 
         artifacts.sort_by { |path, _| -path.length }.each do |path, identity|
-          next unless inside_directory?(path, directory) && canonical_disk_path(path) == path
-          next if registered.include?(path) || disk_file_identity(path) != identity
+          next unless inside_directory?(path, directory) && canonical_path(path) == path
+          next if registered.include?(path) || file_identity(path) != identity
 
           if File.file?(path)
             File.unlink(path)
@@ -906,7 +678,7 @@ module Kitchen
         state[:virtualbox_uuid] = clone_uuid
         state[:virtualbox_clone_request] ||= [source, snapshot]
         state[:virtualbox_linked_clone] = !snapshot.nil?
-        state[:virtualbox_existing_disks] = hard_disks.keys if snapshot
+        state[:virtualbox_existing_disks] = registered_disk_ids if snapshot
         checkpoint(state)
         directory = vm_directory(state)
         verify_clone_destination(state, directory)
