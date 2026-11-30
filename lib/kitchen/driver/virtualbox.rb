@@ -420,7 +420,7 @@ module Kitchen
 
       def validate_remote_box
         return validate_remote_box_source("virtualbox") if respond_to?(:validate_remote_box_source, true)
-        return false unless remote_box_options?
+        return false if config[:box_url].nil? && (!config[:box].nil? || config[:box_url_template].nil?)
 
         raise ActionFailed, "driver.box_url and driver.box_url_template require Test Kitchen with direct box URL support"
       end

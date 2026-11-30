@@ -83,11 +83,15 @@ describe Kitchen::Driver::Virtualbox do
     end
   end
 
-  it "accepts a readable local box and an available provider" do
+  it "accepts a readable local box even with an inherited URL template" do
     Dir.mktmpdir do |root|
       path = File.join(root, "local.box")
       File.write(path, "")
-      driver = Kitchen::Driver::Virtualbox.new(kitchen_root: root, box: "local.box")
+      driver = Kitchen::Driver::Virtualbox.new(
+        kitchen_root: root,
+        box: "local.box",
+        box_url_template: "https://example.invalid/%{platform}.box"
+      )
 
       driver.stub(:command, "") do
         _(driver.doctor({})).must_equal false
