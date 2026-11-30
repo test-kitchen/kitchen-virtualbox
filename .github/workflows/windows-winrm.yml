@@ -72,3 +72,12 @@ jobs:
           export IMG07_BOX="$RUNNER_TEMP/jammy.box"
           export IMG07_SSH_KEY="$RUNNER_TEMP/vagrant-test-key"
           python3 -u .github/img07-clean-host.py
+
+      - name: Retain an image of a failed disposable guest boot
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: img07-guest-boot
+          path: ${{ runner.temp }}/img07-boot.png
+          if-no-files-found: ignore
+          retention-days: 1

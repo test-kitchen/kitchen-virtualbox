@@ -15,7 +15,7 @@ source_name = "source-linux"
 names = ("alpha-linux", "beta-linux")
 fixture_notes = []
 
-def cmd(args, cwd=None, stdin=None, timeout=180):
+def cmd(args, cwd=None, stdin=None, timeout=300):
     p = subprocess.run(args, cwd=cwd, env=env, input=stdin, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
     if p.returncode:
         raise RuntimeError(f"{args[0]} {args[1:3]} ({p.returncode})\n{p.stdout}\n{p.stderr}")
@@ -144,10 +144,27 @@ for unit in ssh.service ssh.socket; do
   printf '[Unit]\nRequires=img07-ssh-host-keys.service\nAfter=img07-ssh-host-keys.service\n' |
     sudo tee "/etc/systemd/system/$unit.d/50-img07-host-keys.conf" >/dev/null
 done
+echo 'Original netplan:'
+sudo cat /etc/netplan/*.yaml
+sudo touch /etc/cloud/cloud-init.disabled
+sudo rm -f /etc/netplan/*.yaml
+sudo tee /etc/netplan/90-img07.yaml >/dev/null <<'NETPLAN'
+network:
+  version: 2
+  ethernets:
+    img07:
+      match:
+        name: "e*"
+      dhcp4: true
+NETPLAN
+sudo chmod 600 /etc/netplan/90-img07.yaml
+sudo netplan generate &&
 sudo rm -f /etc/ssh/ssh_host_* &&
 sudo test ! -e /etc/ssh/ssh_host_ed25519_key &&
 echo IMG07_TEMPLATE_KEYS_REMOVED"""
-    assert "IMG07_TEMPLATE_KEYS_REMOVED" in kitchen(source,"exec",source_name,"-c",prepare)
+    preparation = kitchen(source,"exec",source_name,"-c",prepare)
+    print(preparation, end="", flush=True)
+    assert "IMG07_TEMPLATE_KEYS_REMOVED" in preparation
     vbox("controlvm",source_identity["uuid"],"acpipowerbutton")
     wait_stopped(source_identity["uuid"])
     vbox("modifyvm", source_identity["uuid"],
@@ -178,7 +195,21 @@ echo IMG07_TEMPLATE_KEYS_REMOVED"""
     inspect_archive(artifact,forward,source_identity["port"])
     configure(imports,artifact,["alpha","beta"])
     for name in names:
-        print(kitchen(imports,"create",name),end="",flush=True)
+        try:
+            print(kitchen(imports,"create",name),end="",flush=True)
+        except Exception:
+            log = imports/".kitchen/logs"/f"{name}.log"
+            if log.is_file():
+                print("\n".join(log.read_text().splitlines()[-35:]), flush=True)
+            if state_path(imports,name).is_file():
+                saved = state(imports,name)
+                uuid = saved.get("virtualbox_uuid")
+                if uuid:
+                    info = vbox("showvminfo",uuid,"--machinereadable")
+                    print("\n".join(line for line in info.splitlines() if line.startswith(("VMState=", "firmware=", "Forwarding", "GuestAdditions"))), flush=True)
+                    try: vbox("controlvm",uuid,"screenshotpng",str(Path(os.environ["RUNNER_TEMP"])/"img07-boot.png"))
+                    except RuntimeError as error: print(error,flush=True)
+            raise
     first = {name:identity(imports,name) for name in names}
     for key in ("uuid","port","fingerprint"):
         assert first[names[0]][key] != first[names[1]][key], key
