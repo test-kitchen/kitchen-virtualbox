@@ -77,6 +77,54 @@ class BlankDiskTest < Minitest::Test
     assert_equal "unrelated disk inside the instance directory", File.read(unrelated_disk)
   end
 
+  def test_destroy_removes_a_relocated_owned_disk_and_preserves_a_relocated_unrelated_disk
+    configure
+    assert_kitchen "create"
+    vm = registry
+    media_path = File.join(@root, "media.json")
+    media = JSON.parse(File.read(media_path))
+    boot = vm.fetch("disks").fetch("Storage-0-0")
+    unrelated = File.join(File.dirname(boot), "unrelated.vdi")
+    File.write(unrelated, "unrelated disk")
+    media["22222222-2222-4222-8222-222222222222"] = unrelated
+    vm.fetch("disks")["Storage-1-0"] = unrelated
+
+    relocated_boot = relocate_disk(boot, vm, media)
+    relocated_unrelated = relocate_disk(unrelated, vm, media)
+    File.write(@registry, JSON.generate(vm))
+    File.write(media_path, JSON.generate(media))
+
+    assert_kitchen "destroy"
+    refute File.exist?(relocated_boot)
+    assert_equal "unrelated disk", File.read(relocated_unrelated)
+  end
+
+  def test_destroy_rechecks_foreign_attachments_on_retry
+    configure
+    assert_kitchen "create"
+    vm = registry
+    media_path = File.join(@root, "media.json")
+    media = JSON.parse(File.read(media_path))
+    boot = vm.fetch("disks").fetch("Storage-0-0")
+    id = media.key(boot)
+
+    relocated_boot = relocate_disk(boot, vm, media)
+    File.write(@registry, JSON.generate(vm))
+    File.write(media_path, JSON.generate(media))
+    File.write(File.join(@root, "fail-unregister-once"), "")
+
+    output, status = kitchen("destroy")
+    refute status.success?, output
+    assert_match(/simulated unregister failure/, output)
+    assert_equal relocated_boot, registry.fetch("disks").fetch("Storage-0-0")
+
+    vm = registry
+    vm["foreign_attachments"] = { id => "22222222-2222-4222-8222-222222222222" }
+    File.write(@registry, JSON.generate(vm))
+    assert_kitchen "destroy"
+    assert_equal "boot disk", File.read(relocated_boot)
+  end
+
   def test_destroy_after_attachment_fails_removes_the_unattached_disk
     configure(512)
     File.write(File.join(@root, "fail-attach-once"), "")
@@ -164,6 +212,16 @@ class BlankDiskTest < Minitest::Test
   end
 
   private
+
+  def relocate_disk(path, vm, media)
+    directory = File.join(File.dirname(path), "renamed")
+    FileUtils.mkdir_p(directory)
+    destination = File.join(directory, File.basename(path))
+    File.rename(path, destination)
+    media[media.key(path)] = destination
+    vm.fetch("disks")[vm.fetch("disks").key(path)] = destination
+    destination
+  end
 
   def configure(size = nil)
     config = {
