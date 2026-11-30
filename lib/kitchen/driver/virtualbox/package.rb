@@ -87,8 +87,14 @@ module Kitchen
           slot = /\A"#{Regexp.escape(controller)}-\d+-\d+"\z/
           details.filter_map { |key, value| value if slot.match?(key) && !%w{none emptydrive}.include?(value) }
         end
+        config_file = details["CfgFile"]
         nvram = details["NvramFile"]
-        media = disks + [details["CfgFile"], nvram].compact.reject(&:empty?)
+        # VirtualBox reports the default NVRAM path even for BIOS VMs without one.
+        if config_file && details["firmware"] == "BIOS" && nvram == "#{config_file.delete_suffix(".vbox")}.nvram" &&
+            !File.exist?(nvram) && !File.symlink?(nvram)
+          nvram = nil
+        end
+        media = disks + [config_file, nvram].compact.reject(&:empty?)
         if disks.empty? || media.any? { |path| !File.file?(path) || !File.realpath(path).start_with?("#{directory}/") }
           raise ActionFailed, "Package requires VM-owned disks and no mounted optical media"
         end
