@@ -364,3 +364,17 @@ check that a second apply makes no changes. Puppet and Ansible install their
 runtimes from the Ubuntu package repositories before applying the examples.
 
 Set `VBOXMANAGE` if the VirtualBox CLI is outside `PATH`.
+
+### Parallel creation smoke
+
+With a local Bento Ubuntu box, run the opt-in live isolation check:
+
+```sh
+KITCHEN_VIRTUALBOX_UBUNTU_BOX=/absolute/path/to/ubuntu.box bundle exec ruby examples/parallel-smoke.rb
+```
+
+It starts two Kitchen instances concurrently, checks their VM and guest
+identities and SSH endpoints, tests a port collision and retry, and destroys
+the disposable instances. It checks that the shared archive is unchanged.
+Set `VBOXMANAGE` or `KITCHEN` to select different executables. The smoke uses
+temporary Kitchen state and requires a box with the Bento `vagrant` account.
