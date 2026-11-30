@@ -28,8 +28,9 @@ in the RubyGems account that will own the gem.
 | Workflow filename | `publish.yml` |
 | Environment | `rubygems` |
 
-Set the `RUBYGEMS_OWNER_ID` GitHub Actions variable for the `rubygems`
-environment to the account ID shown on the Pending Trusted Publishers page.
+Restrict the `rubygems` GitHub Actions environment to the `main` branch and
+set its `RUBYGEMS_OWNER_ID` variable to the account ID shown on the Pending
+Trusted Publishers page.
 RubyGems converts the pending publisher after the first successful push. The
 owner ID is only required for that first push.
 
