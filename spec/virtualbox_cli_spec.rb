@@ -17,7 +17,10 @@ describe "VirtualBox diagnostics through Kitchen" do
     case ARGV
     when %w{list vms}
       abort "VirtualBox host unavailable" if ENV["VBOX_SCENARIO"] == "unavailable"
-      puts %("disposable-vm" {#{ENV.fetch("VBOX_FIXTURE_UUID")}}) if ENV["VBOX_SCENARIO"] == "running"
+      if ENV["VBOX_SCENARIO"] == "running"
+        puts %("disposable-vm" {#{ENV.fetch("VBOX_FIXTURE_UUID")}})
+        puts %("unmanaged-vm" {abcdef12-1234-1234-1234-123456789abc})
+      end
     when ["showvminfo", ENV.fetch("VBOX_FIXTURE_UUID"), "--machinereadable"]
       abort "VM is missing" unless ENV["VBOX_SCENARIO"] == "running"
       puts 'VMState="running"'
@@ -71,6 +74,21 @@ describe "VirtualBox diagnostics through Kitchen" do
     output, process = kitchen("missing", "doctor")
     _(process.exitstatus).must_equal 1
     _(output).must_match(/readable local \.box archive: .*demo\.box/)
+  end
+
+  it "lists the configured instances and excludes an unmanaged VirtualBox VM" do
+    config = File.join(@directory, "kitchen.yml")
+    settings = YAML.safe_load_file(config)
+    settings.fetch("suites") << { "name" => "uncreated" }
+    File.write(config, YAML.dump(settings))
+
+    output, process = kitchen("running", "list", "--live", "--json")
+    _(process.success?).must_equal true, output
+    rows = JSON.parse(output).to_h { |row| row.values_at("instance", "status") }
+    _(rows.keys.sort).must_equal %w{default-virtualbox uncreated-virtualbox}
+    _(rows.fetch("default-virtualbox").values_at("state", "resource_id")).must_equal ["running", uuid]
+    _(rows.fetch("uncreated-virtualbox").values_at("state", "resource_id")).must_equal ["not_created", nil]
+    _(File.exist?(File.join(@directory, ".kitchen", "uncreated-virtualbox.yml"))).must_equal false
   end
 
   it "reports an unavailable provider and retains the saved VM ID" do
