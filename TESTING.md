@@ -8,9 +8,12 @@ With a local Bento Ubuntu box, run the opt-in live isolation check:
 KITCHEN_VIRTUALBOX_UBUNTU_BOX=/absolute/path/to/ubuntu.box bundle exec ruby test/live/parallel_smoke.rb
 ```
 
-It starts two Kitchen instances concurrently, checks their VM and guest
-identities and SSH endpoints, tests a port collision and retry, and destroys
-the disposable instances. It checks that the shared archive is unchanged.
+It starts two Kitchen instances concurrently and checks their VM identities and
+SSH endpoints. A third instance starts after an occupied-port failure and
+retry. The two peers communicate over a named private network while the third
+remains isolated on a separate network using the same subnet. All three
+guests keep management SSH, and the test checks both adapter MACs against
+VirtualBox. Teardown removes the instances and preserves the shared archive.
 Set `VBOXMANAGE` or `KITCHEN` to select different executables. The smoke uses
 temporary Kitchen state and requires a box with the Bento `vagrant` account.
 
