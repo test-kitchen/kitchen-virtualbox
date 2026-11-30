@@ -154,6 +154,8 @@ echo IMG07_TEMPLATE_KEYS_REMOVED"""
          "--vrde-property", f"Security/ServerCertificate={root}/fixture-server-cert.pem",
          "--vrde-property", f"Security/ServerPrivateKey={root}/fixture-server-key.pem")
     before_info = vbox("showvminfo",source_identity["uuid"],"--machinereadable")
+    assert 'firmware="BIOS"' in before_info, before_info
+    print("PASS source VM uses BIOS firmware", flush=True)
     print("SOURCE attached media and controller entries:", flush=True)
     for entry in before_info.splitlines():
         match = re.match(r'^(CfgFile|NvramFile|storagecontrollername[0-9]+|"[^"]+-[0-9]+-[0-9]+")="(.*)"$', entry)
