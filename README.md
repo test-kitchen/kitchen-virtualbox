@@ -4,6 +4,10 @@ Run Test Kitchen against disposable Linux and Windows VirtualBox guests. This
 driver uses VirtualBox 7.2's `VBoxManage`, Test Kitchen's box library and
 Kitchen's SSH or WinRM transport.
 
+Install VirtualBox 7.2 on the host. In your Kitchen project's `Gemfile`, add
+`gem "kitchen-virtualbox"` and run `bundle install`. Set `driver.name` to
+`virtualbox` in `kitchen.yml`.
+
 ```yaml
 driver:
   name: virtualbox
