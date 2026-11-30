@@ -16,6 +16,7 @@ require "socket" unless defined?(Socket)
 require "tempfile" unless defined?(Tempfile)
 require "time" unless defined?(Time.zone_offset)
 require "tmpdir" unless defined?(Dir.mktmpdir)
+require_relative "virtualbox/owned_media"
 require_relative "virtualbox/package"
 
 module Kitchen
@@ -29,6 +30,8 @@ module Kitchen
       default_config :box_cache
       default_config :cpus
       default_config :memory
+      default_config :source_vm
+      default_config :source_snapshot
       default_config :vboxmanage, "VBoxManage"
       default_config :insert_key, true
       default_config :port_forward
@@ -46,6 +49,7 @@ module Kitchen
       private_constant :MANAGED_SHARE_NAME_PATTERN
 
       include Box::Source
+      include VirtualboxOwnedMedia
       include VirtualboxPackage
 
       module RestoreTransportGuard
@@ -66,6 +70,9 @@ module Kitchen
 
       def create(state)
         validate_hardware
+        source = config[:source_vm]
+        snapshot = config[:source_snapshot]
+        validate_clone_source(source, snapshot)
         size = config[:disk_size_mib]
         unless size.nil? || (size.is_a?(Integer) && size > 0)
           raise ActionFailed, "VirtualBox driver.disk_size_mib must be a positive integer"
@@ -73,32 +80,40 @@ module Kitchen
 
         forward_ports = configured_forward_ports
         private_network, private_address = private_network_settings
+        if winrm? && private_network
+          raise ActionFailed, "VirtualBox private networking requires the SSH transport"
+        end
+
         folders = synced_folders
         prepare_state(state)
+        if source.nil? && state[:virtualbox_uuid] == state[:virtualbox_token]
+          raise ActionFailed, "Run kitchen destroy before switching from a registered VirtualBox clone to a box."
+        end
+
+        verify_clone_request(source, snapshot, state)
         uuid = if state[:virtualbox_restore_pending]
                  managed_vm_info(state).fetch("UUID")
                else
                  registered_uuid(state)
                end
+        managed_vm_info(state) if uuid && state[:virtualbox_linked_clone] && !state[:virtualbox_restore_pending]
         unless uuid
-          reset_missing_vm(state) if state[:virtualbox_uuid]
-          uuid = import_vm(state)
-        end
-        unless state[:virtualbox_uuid]
-          directory = File.realpath(vm_directory(state))
-          paths = storage_slots(vm_info(uuid)).values
-          state[:virtualbox_media_identities] = registered_disks.filter_map do |id, path|
-            next unless paths.include?(path) && path.start_with?("#{directory}/")
+          if source && (state.key?(:virtualbox_media_identities) || state[:virtualbox_linked_media])
+            raise ActionFailed, "The registered VirtualBox clone is missing. Run kitchen destroy before recreating it."
+          end
 
-            identity = disk_identity(path)
-            [id.to_sym, identity] if identity
-          end.to_h
+          reset_missing_vm(state) if state[:virtualbox_uuid] && !source
+          uuid = source ? clone_vm(source, snapshot, state) : import_vm(state)
         end
+        record_base_disk_identities(uuid, state)
+        require_linked_clone_media(state) if state[:virtualbox_linked_clone]
         state[:virtualbox_uuid] = uuid
         checkpoint(state) unless state[:virtualbox_restore_pending]
-        attach_blank_disk(uuid, state, size) if size && !state[:virtualbox_restore_pending]
-        ensure_running(uuid, state, forward_ports, private_network, private_address, folders)
-        configure_ssh(uuid, state)
+        with_linked_clone_artifacts(uuid, state) do
+          attach_blank_disk(uuid, state, size) if size && !state[:virtualbox_restore_pending]
+          ensure_running(uuid, state, forward_ports, private_network, private_address, folders)
+        end
+        configure_ssh(uuid, state) unless winrm?
         connection = instance.transport.connection(state.except(:virtualbox_restore_pending))
         connection.wait_until_ready
         configure_private_address(connection, uuid, private_address) if private_address
@@ -110,14 +125,23 @@ module Kitchen
 
         directory = vm_directory(state)
         uuid = registered_uuid(state)
-        managed_vm_info(state) if uuid && state[:virtualbox_restore_pending]
+        verify_clone_destination(state, directory) unless uuid || state[:virtualbox_linked_media]
+        managed_vm_info(state) if uuid && (state[:virtualbox_restore_pending] || state[:virtualbox_linked_clone])
         if uuid
           snapshots = vbox("snapshot", uuid, "list", "--machinereadable", returns: [0, 1]).strip
           unless snapshots == "This machine does not have any snapshots"
             raise ActionFailed, "Cannot destroy the VirtualBox VM while snapshot media ownership is unverified"
           end
 
+          if state[:virtualbox_linked_clone]
+            require_linked_clone_media(state)
+            record_linked_clone_artifacts(uuid, state) unless state.key?(:virtualbox_linked_artifacts)
+            verify_linked_clone_media(directory, state)
+            state[:virtualbox_destroying] = true
+            checkpoint(state)
+          end
           info = vm_info(uuid)
+          tracked_config = linked_config_artifacts(info["CfgFile"], state) if state[:virtualbox_linked_clone]
           status = info.fetch("VMState")
           case status
           when "running", "paused", "stuck"
@@ -125,10 +149,22 @@ module Kitchen
           when "saved"
             vbox("discardstate", uuid)
           end
-          detach_unowned_media(uuid, info, state)
-          vbox("unregistervm", uuid, "--delete")
+          # Linked clones share a disk chain with their source.
+          if state[:virtualbox_linked_clone]
+            detach_linked_clone_owned_disks(uuid, info, state)
+            clean_owned_media(state)
+            vbox("unregistervm", uuid)
+            refresh_linked_config_artifacts(uuid, state, tracked_config)
+          else
+            detach_unowned_media(uuid, info, state)
+            vbox("unregistervm", uuid, "--delete")
+          end
         end
         clean_owned_media(state)
+        if state[:virtualbox_linked_clone] && state[:virtualbox_linked_media]
+          close_linked_clone_media(directory, state)
+          remove_linked_clone_artifacts(directory, state) if File.directory?(directory)
+        end
         FileUtils.rm_f(File.join(directory, "ssh_key"))
         invalidate_key_history(state)
         Dir.rmdir(directory) if File.directory?(directory) && Dir.empty?(directory)
@@ -170,7 +206,7 @@ module Kitchen
       end
 
       def doctor(_state)
-        checks = [-> { vbox("list", "vms") }, method(:validate_box)]
+        checks = [-> { vbox("list", "vms") }, method(:validate_vm_source)]
         problems = checks.filter_map do |check|
           check.call
           nil
@@ -182,129 +218,6 @@ module Kitchen
       end
 
       private
-
-      def attach_blank_disk(uuid, state, size)
-        unless state[:virtualbox_media_identities]
-          raise ActionFailed, "Recreate the VirtualBox instance before enabling driver.disk_size_mib"
-        end
-
-        info = vm_info(uuid)
-        id = state[:virtualbox_blank_disk_uuid]
-        if state[:virtualbox_disk_size_mib] && state[:virtualbox_disk_size_mib] != size
-          raise ActionFailed, "Destroy the VirtualBox instance before changing driver.disk_size_mib"
-        end
-
-        if id
-          path = verified_owned_disks(state)[id]
-          raise ActionFailed, "Cannot verify the VirtualBox blank disk identity" unless path
-
-          return if storage_slots(info).value?(path)
-        end
-
-        unless info.fetch("VMState") == "poweroff"
-          raise ActionFailed, "Power off the VirtualBox instance before attaching a blank test disk"
-        end
-
-        controller, port, device = ensure_free_disk_slot(uuid, info)
-        unless id
-          path = File.join(File.realpath(vm_directory(state)), "test-disk-#{SecureRandom.uuid}.vdi")
-          vbox("createmedium", "disk", "--filename", path, "--size", size.to_s, "--format", "VDI")
-          id = registered_disks.key(path)
-          identity = disk_identity(path)
-          raise ActionFailed, "VirtualBox did not report the new blank disk identity" unless id && identity
-
-          state[:virtualbox_media_identities][id.to_sym] = identity
-          state[:virtualbox_blank_disk_uuid] = id
-          state[:virtualbox_disk_size_mib] = size
-          checkpoint(state)
-        end
-        vbox("storageattach", uuid, "--storagectl", controller, "--port", port, "--device", device,
-          "--type", "hdd", "--medium", id)
-      end
-
-      def ensure_free_disk_slot(uuid, info)
-        slots = storage_slots(info)
-        expandable = nil
-        info.each_key do |key|
-          next unless (match = /\Astoragecontrollername(\d+)\z/.match(key))
-
-          index = match[1]
-          type = info["storagecontrollertype#{index}"]
-          next if %w{I82078 USB}.include?(type)
-
-          name = info.fetch(key)
-          devices = %w{PIIX3 PIIX4 ICH6}.include?(type) ? %w{0 1} : ["0"]
-          port_count = Integer(info.fetch("storagecontrollerportcount#{index}"))
-          max_ports = Integer(info.fetch("storagecontrollermaxportcount#{index}", port_count))
-          expandable ||= [name, port_count] if port_count < max_ports
-          port_count.times do |port|
-            devices.each do |device|
-              medium = slots[[name, port.to_s, device]]
-              return [name, port.to_s, device] if medium.nil? || medium == "none"
-            end
-          end
-        end
-        if expandable
-          name, port = expandable
-          vbox("storagectl", uuid, "--name", name, "--portcount", (port + 1).to_s)
-          return [name, port.to_s, "0"]
-        end
-
-        raise ActionFailed, "VirtualBox VM has no free disk slot for driver.disk_size_mib"
-      end
-
-      def storage_slots(info)
-        controllers = info.filter_map { |key, value| value if /\Astoragecontrollername\d+\z/.match?(key) }
-        info.each_with_object({}) do |(key, value), slots|
-          match = /\A"(.+)-(\d+)-(\d+)"\z/.match(key)
-          slots[match.captures] = value if match && controllers.include?(match[1])
-        end
-      end
-
-      def detach_unowned_media(uuid, info, state)
-        owned_disks = verified_owned_disks(state)
-        storage_slots(info).each do |(controller, port, device), medium|
-          next if %w{none emptydrive}.include?(medium)
-
-          id = info[%Q{"#{controller}-ImageUUID-#{port}-#{device}"}]
-          next if owned_disks[id] == medium
-
-          vbox("storageattach", uuid, "--storagectl", controller, "--port", port, "--device", device, "--medium", "none")
-        end
-      end
-
-      def clean_owned_media(state)
-        verified_owned_disks(state).each_key do |id|
-          vbox("closemedium", "disk", id, "--delete")
-        end
-      end
-
-      def registered_disks
-        vbox("list", "hdds").split(/\n\s*\n/).filter_map do |entry|
-          id = entry[/^UUID:[ \t]+([0-9a-f-]+)$/, 1]
-          path = entry[/^Location:[ \t]+(.+)$/, 1]
-          [id, path] if id && path && entry.match?(/^Parent UUID:[ \t]+base$/)
-        end.to_h
-      end
-
-      def verified_owned_disks(state)
-        identities = state[:virtualbox_media_identities] || {}
-        return {} if identities.empty?
-
-        registered_disks.select do |id, path|
-          identity = identities[id.to_sym]
-          identity && identity == disk_identity(path)
-        end
-      end
-
-      def disk_identity(path)
-        return unless File.realpath(path) == path
-
-        stat = File.stat(path)
-        [path, stat.dev, stat.ino] if stat.file?
-      rescue Errno::ENOENT, Errno::ENOTDIR
-        nil
-      end
 
       def reset_missing_vm(state)
         %i{virtualbox_token virtualbox_uuid virtualbox_owned_media virtualbox_media_identities
@@ -482,6 +395,26 @@ module Kitchen
           message: message, checked_at: Time.now.utc.iso8601 }
       end
 
+      def validate_vm_source
+        source = config[:source_vm]
+        validate_clone_source(source, config[:source_snapshot])
+        source.nil? ? validate_box : powered_off_source_uuid(source)
+      end
+
+      def validate_clone_source(source, snapshot)
+        unless snapshot.nil? || (snapshot.is_a?(String) && !snapshot.strip.empty? && source && config[:box].nil?)
+          raise ActionFailed, "Set driver.source_snapshot to an existing snapshot name or UUID with driver.source_vm and without driver.box"
+        end
+
+        validate_source_vm(source)
+      end
+
+      def validate_source_vm(source)
+        unless source.nil? || (source.is_a?(String) && !source.strip.empty? && config[:box].nil?)
+          raise ActionFailed, "Set driver.source_vm to a registered VirtualBox VM name or UUID without driver.box"
+        end
+      end
+
       def validate_box
         box = config[:box]
         if box.is_a?(Hash)
@@ -505,11 +438,131 @@ module Kitchen
         raise ActionFailed, "VirtualBox driver.box must point to a readable local .box archive: #{path}"
       end
 
+      def canonical_path(path)
+        File.realpath(path)
+      rescue SystemCallError
+        nil
+      end
+
+      def file_identity(path)
+        stat = File.stat(path)
+        [stat.dev, stat.ino]
+      end
+
+      def with_linked_clone_artifacts(uuid, state)
+        return yield unless state[:virtualbox_linked_clone]
+
+        record_linked_clone_artifacts(uuid, state) unless state.key?(:virtualbox_linked_artifacts)
+        tracked = linked_config_artifacts(vm_info(uuid)["CfgFile"], state)
+        begin
+          yield
+        ensure
+          refresh_linked_config_artifacts(uuid, state, tracked)
+          unless state[:virtualbox_linked_start_attempted]
+            state[:virtualbox_linked_start_attempted] = true
+            record_linked_clone_artifacts(uuid, state)
+          end
+        end
+      end
+
+      def record_linked_clone_artifacts(uuid, state)
+        directory = vm_directory(state)
+        info = vm_info(uuid)
+        files = []
+        if (config_file = info["CfgFile"])
+          files.push(config_file, "#{config_file}-prev", config_file.sub(/\.vbox\z/, ".nvram"))
+        end
+        if (logs = info["LogFldr"]) && inside_directory?(canonical_path(logs), directory)
+          files.concat(Dir.glob("VBox.log{,.[0-9]*}", base: logs).map { |name| File.join(logs, name) })
+        end
+
+        artifacts = Array(state[:virtualbox_linked_artifacts]).to_h
+        files.each do |file|
+          path = canonical_path(file)
+          next unless inside_directory?(path, directory) && File.file?(file) && !File.symlink?(file)
+
+          artifacts[path] ||= file_identity(path)
+          parent = File.dirname(path)
+          while inside_directory?(parent, directory)
+            artifacts[parent] ||= file_identity(parent)
+            parent = File.dirname(parent)
+          end
+        end
+        state.fetch(:virtualbox_linked_media).each do |chain, _|
+          parent = File.dirname(chain.first[1])
+          artifacts[parent] = file_identity(parent) if inside_directory?(parent, directory)
+        end
+        state[:virtualbox_linked_artifacts] = artifacts.to_a
+        checkpoint(state)
+      end
+
+      def linked_config_artifacts(config_path, state)
+        return [] unless config_path
+
+        canonical = canonical_path(config_path)
+        return [] unless canonical
+
+        config_paths = [canonical, "#{canonical}-prev"]
+        Array(state[:virtualbox_linked_artifacts]).select do |path, identity|
+          config_paths.include?(path) && canonical_path(path) == path && file_identity(path) == identity
+        end
+      end
+
+      def refresh_linked_config_artifacts(uuid, state, tracked)
+        return if tracked.empty?
+
+        artifacts = state.fetch(:virtualbox_linked_artifacts).to_h
+        tracked.each do |path, identity|
+          next unless canonical_path(path) == path && File.file?(path)
+
+          current = file_identity(path)
+          next if current == identity
+
+          config = REXML::Document.new(File.binread(path))
+          machine = config.elements["/VirtualBox/Machine"]
+          artifacts[path] = current if machine && machine.attributes["uuid"]&.casecmp?("{#{uuid}}")
+        rescue REXML::ParseException, SystemCallError
+          next
+        end
+        state[:virtualbox_linked_artifacts] = artifacts.to_a
+        checkpoint(state)
+      end
+
+      def remove_linked_clone_artifacts(directory, state)
+        artifacts = Array(state[:virtualbox_linked_artifacts])
+        registered = registered_disk_paths
+
+        artifacts.sort_by { |path, _| -path.length }.each do |path, identity|
+          next unless inside_directory?(path, directory) && canonical_path(path) == path
+          next if registered.include?(path) || file_identity(path) != identity
+
+          if File.file?(path)
+            File.unlink(path)
+          elsif File.directory?(path) && Dir.empty?(path)
+            Dir.rmdir(path)
+          end
+        end
+      end
+
+      def inside_directory?(path, directory)
+        path&.start_with?("#{directory}/")
+      end
+
+      def verify_clone_request(source, snapshot, state)
+        previous = state[:virtualbox_clone_request]
+        legacy_full_clone = !previous && state.key?(:virtualbox_media_identities) &&
+          state[:virtualbox_token] == state[:virtualbox_uuid]
+        if state[:virtualbox_destroying] || (previous && previous != [source, snapshot]) || (legacy_full_clone && snapshot)
+          raise ActionFailed, "Run kitchen destroy before recreating the VirtualBox instance with this configuration"
+        end
+      end
+
       def prepare_state(state)
         return if state[:virtualbox_token]
 
         state[:virtualbox_token] = SecureRandom.uuid
         state[:virtualbox_name] = vm_name(state)
+        state[:virtualbox_uuid] = state[:virtualbox_token] if config[:source_vm]
         checkpoint(state)
       end
 
@@ -536,18 +589,120 @@ module Kitchen
           raise ActionFailed, "Invalid VirtualBox instance ID in Kitchen state"
         end
 
-        File.join(File.realpath(File.dirname(state_file.path)), "virtualbox-#{token}")
+        parent = File.dirname(state_file.path)
+        parent = File.realpath(parent) if File.directory?(parent)
+        directory = File.join(parent, "virtualbox-#{token}")
+        if File.symlink?(directory)
+          raise ActionFailed, "VirtualBox instance directory is a symlink: #{directory}"
+        end
+
+        directory
       end
 
       def registered_uuid(state)
-        vbox("list", "vms").each_line do |line|
-          entry = /\A"(.*)" \{([0-9a-f-]+)\}\s*\z/i.match(line)
-          next unless entry
+        registered_vms.find do |name, uuid|
+          state[:virtualbox_uuid] ? uuid == state[:virtualbox_uuid] : name == state[:virtualbox_name]
+        end&.last
+      end
 
-          name, uuid = entry.captures
-          return uuid if state[:virtualbox_uuid] ? uuid == state[:virtualbox_uuid] : name == state[:virtualbox_name]
+      def registered_vms
+        vbox("list", "vms").each_line.filter_map do |line|
+          entry = /\A"(.*)" \{([0-9a-f-]+)\}\s*\z/i.match(line)
+          entry&.captures
         end
-        nil
+      end
+
+      def powered_off_source_uuid(source)
+        vms = registered_vms
+        source_vm = vms.find { |_, uuid| uuid.casecmp?(source) } || vms.find { |name, _| name == source }
+        raise ActionFailed, "VirtualBox source VM is not registered: #{source}" unless source_vm
+
+        source_uuid = source_vm.last
+        status = vm_info(source_uuid).fetch("VMState")
+        unless status == "poweroff"
+          raise ActionFailed, "VirtualBox source VM #{source.inspect} must be powered off (current state: #{status})"
+        end
+
+        source_uuid
+      end
+
+      def verify_clone_destination(state, directory)
+        return unless state[:virtualbox_uuid] == state[:virtualbox_token] && !state.key?(:virtualbox_media_identities)
+        return unless File.directory?(directory) && !Dir.empty?(directory)
+
+        raise ActionFailed, "VirtualBox left files before registering the clone. Inspect and clear #{directory} before retrying."
+      end
+
+      def linked_source_snapshot(source_uuid, requested)
+        path = vm_info(source_uuid).fetch("CfgFile")
+        settings = REXML::Document.new(File.binread(path))
+        id = requested.delete_prefix("{").delete_suffix("}").downcase
+        snapshots = settings.get_elements("//Snapshot")
+        matches = if UUID_PATTERN.match?(id)
+                    snapshots.select { |entry| entry.attributes["uuid"]&.casecmp?("{#{id}}") }
+                  else
+                    snapshots.select { |entry| entry.attributes["name"] == requested }
+                  end
+        unless matches.one?
+          raise ActionFailed, "Select an existing, unique VirtualBox source snapshot by name or UUID"
+        end
+
+        snapshot = matches.first
+        raise ActionFailed, "Take the VirtualBox snapshot while the guest is powered off" if snapshot.attributes["stateFile"]
+
+        snapshot_id = snapshot.attributes["uuid"].to_s.delete_prefix("{").delete_suffix("}").downcase
+        disks = snapshot.get_elements("Hardware/StorageControllers/StorageController/AttachedDevice").filter_map do |device|
+          next unless device.attributes["type"] == "HardDisk"
+
+          slot = [device.parent.attributes["name"], device.attributes["port"], device.attributes["device"]]
+          disk = device.elements["Image"]&.attributes&.[]("uuid").to_s.delete_prefix("{").delete_suffix("}").downcase
+          unless slot.none?(&:nil?) && UUID_PATTERN.match?(disk)
+            raise ActionFailed, "Could not verify VirtualBox source snapshot disk slots"
+          end
+
+          [slot, disk]
+        end
+        if !UUID_PATTERN.match?(snapshot_id) || disks.empty? || disks.to_h.size != disks.size
+          raise ActionFailed, "Could not verify VirtualBox source snapshot disk slots"
+        end
+
+        [snapshot_id, disks.to_h]
+      rescue REXML::ParseException, SystemCallError, KeyError
+        raise ActionFailed, "Could not read VirtualBox source snapshot settings"
+      end
+
+      def clone_vm(source, snapshot, state)
+        source_uuid = powered_off_source_uuid(source)
+        snapshot_id, expected_disks = linked_source_snapshot(source_uuid, snapshot) if snapshot
+        clone_uuid = state.fetch(:virtualbox_token)
+        state[:virtualbox_uuid] = clone_uuid
+        state[:virtualbox_clone_request] ||= [source, snapshot]
+        state[:virtualbox_linked_clone] = !snapshot.nil?
+        state[:virtualbox_existing_disks] = registered_disk_ids if snapshot
+        checkpoint(state)
+        directory = vm_directory(state)
+        verify_clone_destination(state, directory)
+        FileUtils.mkdir_p(directory, mode: 0o700)
+        clone_options = snapshot ? ["--options=Link", "--snapshot=#{snapshot_id}"] : []
+        begin
+          vbox("clonevm", source_uuid, "--mode", "machine", "--name", state.fetch(:virtualbox_name),
+            "--uuid", clone_uuid, "--basefolder", directory, "--register", *clone_options)
+        rescue ActionFailed => e
+          raise unless snapshot
+
+          if (registered = registered_uuid(state))
+            record_linked_clone_media(state, expected_disks)
+            record_linked_clone_artifacts(registered, state)
+          end
+          raise ActionFailed, "Could not link VirtualBox snapshot #{snapshot.inspect} on #{source.inspect}. " \
+            "Choose an existing snapshot taken while the source was powered off. #{e.message}"
+        end
+        registered = registered_uuid(state) || raise(ActionFailed, "VirtualBox did not register #{state[:virtualbox_name]}")
+        if snapshot
+          record_linked_clone_media(state, expected_disks)
+          record_linked_clone_artifacts(registered, state)
+        end
+        registered
       end
 
       def import_vm(state)
@@ -565,16 +720,19 @@ module Kitchen
             raise ActionFailed, "VirtualBox box is missing a regular box.ovf: #{source}"
           end
 
-          hardware = HARDWARE_LIMITS.keys.flat_map do |setting|
-            config[setting] ? ["--#{setting}", config[setting].to_s] : []
-          end
-          vbox("import", appliance, "--options", "importtovdi", "--vsys", "0", "--vmname", state.fetch(:virtualbox_name), "--basefolder", directory, *hardware)
+          vbox("import", appliance, "--options", "importtovdi", "--vsys", "0", "--vmname", state.fetch(:virtualbox_name), "--basefolder", directory, *hardware_options)
         end
         uuid = registered_uuid(state) || raise(ActionFailed, "VirtualBox did not register #{state[:virtualbox_name]}")
         File.write(key_history_path(state), uuid, mode: "wx", perm: 0o600)
         uuid
       rescue Box::LocalArchive::InvalidBox => e
         raise ActionFailed, e.message
+      end
+
+      def hardware_options
+        HARDWARE_LIMITS.keys.flat_map do |setting|
+          config[setting] ? ["--#{setting}", config[setting].to_s] : []
+        end
       end
 
       def configured_forward_ports
@@ -620,18 +778,31 @@ module Kitchen
         host_port, forwarded_guest_port = forward_ports
         forward_rule = "kitchen-forward,tcp,127.0.0.1,#{host_port},,#{forwarded_guest_port}" if host_port
         info = vm_info(uuid)
+        if state[:virtualbox_linked_clone] && info.fetch("VMState") == "saved"
+          raise ActionFailed, "Linked clone has a saved runtime state. Run kitchen destroy and choose a snapshot taken while the source was powered off."
+        end
+
+        winrm = winrm?
+        if winrm && info.any? { |key, value| /\Anic(?:[2-9]|[1-9]\d+)\z/.match?(key) && value != "none" }
+          raise ActionFailed, "VirtualBox WinRM requires a box with only its first network adapter enabled"
+        end
+
+        rule_name = winrm ? "kitchen-winrm" : "kitchen-ssh"
+        guest_port = instance.transport[:port] || 22
+        rule_prefix = "#{rule_name},tcp,127.0.0.1,"
         actual_network = info["intnet2"] if info["nic2"] == "intnet"
         verify_private_settings(state, actual_network, private_network, private_address)
         extra_adapters = info.keys.grep(/\Anic[3-8]\z/).reject { |key| info[key] == "none" }
-        forwarding = info.select { |key, _| key.start_with?("Forwarding(") }.values
         recovering = state[:virtualbox_restore_pending]
-        guest_port = instance.transport[:port] || 22
         if info.fetch("VMState") == "running"
-          rule = forwarding.find { |value| value.start_with?("kitchen-ssh,tcp,127.0.0.1,") }
-          raise ActionFailed, "Running VirtualBox VM is missing its Kitchen SSH forwarding rule" unless rule
+          forwarding = forwarding_rules(info)
+          rule = forwarding.find { |value| value.start_with?(rule_prefix) }
+          unless rule && (!winrm || rule.end_with?(",,#{guest_port}"))
+            raise ActionFailed, "Running VirtualBox VM is missing its #{rule_name} forwarding rule for the configured transport. Run kitchen destroy before changing the transport or its guest port."
+          end
 
           port = Integer(rule.split(",").fetch(3))
-          if recovering && (state[:port] != port || info["nic1"] != "nat" || rule != "kitchen-ssh,tcp,127.0.0.1,#{port},,#{guest_port}")
+          if recovering && (state[:port] != port || info["nic1"] != "nat" || rule != "#{rule_prefix}#{port},,#{guest_port}")
             raise ActionFailed, "Shut down the restored VirtualBox VM before running kitchen create"
           end
 
@@ -647,12 +818,19 @@ module Kitchen
             raise ActionFailed, "Shut down the restored VirtualBox VM before running kitchen create"
           end
 
-          configure_shared_folders(uuid, state, folders, info)
           state[:port] = ssh_host_port(host_port)
-          forwarding.each do |existing_rule|
+          # Registered-source clones use the Kitchen token as their VM UUID.
+          if uuid == state[:virtualbox_token]
+            isolate_clone(uuid, info, Array(state[:virtualbox_managed_shares]),
+              keep_private_adapter: private_network && actual_network == private_network)
+            info = vm_info(uuid)
+          end
+          configure_shared_folders(uuid, state, folders, info)
+          forwarding_rules(info).each do |existing_rule|
             vbox("modifyvm", uuid, "--nat-pf1", "delete", existing_rule.split(",").first)
           end
-          options = ["--nic1", "nat", "--nat-pf1", "kitchen-ssh,tcp,127.0.0.1,#{state[:port]},,#{guest_port}"]
+          options = ["--nic1", "nat", "--nat-pf1", "#{rule_prefix}#{state[:port]},,#{guest_port}"]
+          options.push("--vrde", "off", "--nat-localhostreachable1", "off") if winrm
           options.push("--nat-pf1", forward_rule) if forward_rule
           vbox("modifyvm", uuid, *options)
           if private_network
@@ -723,6 +901,29 @@ module Kitchen
           echo "VirtualBox private adapter #{formatted_mac} is missing in the guest" >&2
           exit 1
         SH
+      end
+
+      def winrm?
+        defined?(Kitchen::Transport::Winrm) && instance.transport.is_a?(Kitchen::Transport::Winrm)
+      end
+
+      def forwarding_rules(info)
+        info.select { |key, _| key.start_with?("Forwarding(") }.values
+      end
+
+      def isolate_clone(uuid, info, owned_shares, keep_private_adapter:)
+        options = %w{--vrde off --clipboard-mode disabled --drag-and-drop disabled
+          --usb-ohci off --usb-ehci off --usb-xhci off --nic-trace1 off --nic1 nat --cable-connected1 on}
+        info.each do |key, value|
+          if (adapter = /\Anic([0-9]+)\z/.match(key))
+            next if key == "nic2" && keep_private_adapter
+
+            options.push("--#{key}", "none") if adapter[1].to_i > 1 && value != "none"
+          elsif key.start_with?("SharedFolderNameMachineMapping") && !owned_shares.include?(value)
+            vbox("sharedfolder", "remove", uuid, "--name=#{value}")
+          end
+        end
+        vbox("modifyvm", uuid, *options, *hardware_options)
       end
 
       def configure_ssh(uuid, state)

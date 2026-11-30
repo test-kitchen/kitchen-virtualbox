@@ -1,8 +1,8 @@
 # kitchen-virtualbox
 
-Run Test Kitchen against disposable Linux VirtualBox guests. This driver uses
-VirtualBox 7.2's `VBoxManage`, Test Kitchen's shared box library and
-Kitchen's SSH transport.
+Run Test Kitchen against disposable Linux and Windows VirtualBox guests. This
+driver uses VirtualBox 7.2's `VBoxManage`, Test Kitchen's box library and
+Kitchen's SSH or WinRM transport.
 
 ```yaml
 driver:
@@ -19,9 +19,9 @@ platforms:
 
 Kitchen selects the VirtualBox archive for the host architecture and verifies
 its size and SHA-256 before importing `box.ovf`. A trusted local `.box` path can
-also be used directly. The archive should contain one Linux appliance.
+also be used directly. The archive should contain one appliance.
 
-The driver boots the imported VM headless and forwards its SSH port to a
+For Linux, the driver boots the imported VM headless and forwards its SSH port to a
 loopback port. Bento bootstrap uses the guest's `vagrant` account and
 VirtualBox Guest Additions to install a per-instance key. With an image that
 already has credentials, configure `transport.ssh_key` or
@@ -29,7 +29,7 @@ already has credentials, configure `transport.ssh_key` or
 The `vboxmanage` driver option can point to a binary outside `PATH`.
 
 Set `driver.cpus` to the number of virtual processors and `driver.memory` to
-guest RAM in MB when importing a new VM. Both settings accept positive
+guest RAM in MB when importing a VM or starting a registered-source clone. Both settings accept positive
 integers within VirtualBox 7.2's limits (1–64 CPUs and 4–2,097,152 MB).
 Omit either setting to retain the corresponding value from the image.
 Run `kitchen destroy` followed by
@@ -50,7 +50,7 @@ Kitchen project. This driver requires Test Kitchen 4.2 or newer for the
 shared box catalog and cache API.
 Set `TEST_KITCHEN_PATH` to use another compatible local checkout.
 
-Kitchen stores verified catalog-backed boxes in its local cache. Use
+Catalog-backed boxes are copied to the local Kitchen cache. Use
 `kitchen box prune --dry-run` to see unused archives and their size. Run
 `kitchen destroy` to release a VM's cache lease.
 
@@ -89,9 +89,153 @@ with that support. Use `kitchen box doctor --checksum` to download and verify
 remote entries. Filter by name, version, provider and architecture to check
 a specific archive.
 
+## Windows over WinRM
+
+Use a trusted Windows VirtualBox `.box` with one enabled network adapter,
+an enabled WinRM listener and firewall rule, and a test account that can run
+PowerShell remoting. The box must boot headless on the host architecture.
+For example, use Windows Server 2022 x86-64 on a supported x86-64 host, or
+Windows 11 Arm64 on an Apple silicon Mac. See Oracle's
+[host and guest combinations](https://docs.oracle.com/en/virtualization/virtualbox/7.2/user/Introduction.html).
+
+To prepare a private smoke box on an Apple silicon Mac, install Windows 11 Pro
+from the [Microsoft Arm64 ISO](https://www.microsoft.com/en-us/software-download/windows11arm64)
+in a Windows 11 Arm VM with one NAT adapter. Use a dedicated local
+administrator with a unique password. From elevated Windows PowerShell,
+enable the WinRM listener with `Enable-PSRemoting -Force -SkipNetworkProfileCheck`.
+Keep the source on NAT without port forwards. Use the example's default
+`negotiate` transport and leave WinRM Basic authentication and unencrypted
+messages disabled. Detach the ISO and shut Windows down before exporting.
+
+Export into a new private directory and archive the OVF and its accompanying
+files. Keep the resulting box local because its disk contains the test account.
+
+```sh
+VBoxManage export W11-ARM-SMOKE --output box.ovf
+printf '%s\n' '{"provider":"virtualbox"}' > metadata.json
+tar -czf windows-arm64.box -- metadata.json box.ovf *.vmdk
+```
+
+Set `transport.name: winrm` and supply the image's credentials through
+Kitchen configuration. The driver uses NAT on the first adapter and replaces
+its imported port forwards with a WinRM forward bound to `127.0.0.1`. Kitchen
+chooses the guest port from the transport configuration (5985 for the default
+HTTP listener, 5986 for SSL, or `transport.port` for a custom listener).
+The image supplies authentication and listener settings.
+
+The Windows smoke suite writes and checks a marker file over WinRM. Set these
+environment variables and run it from the driver checkout.
+
+- `KITCHEN_VIRTUALBOX_WINDOWS_BOX` is the absolute path to the Windows box.
+- `KITCHEN_WINRM_USERNAME` and `KITCHEN_WINRM_PASSWORD` are the image credentials.
+- `KITCHEN_WINRM_TRANSPORT` optionally selects `ssl`. Use a certificate trusted
+  by Ruby on the host and valid for the loopback IP address `127.0.0.1`.
+  Keep `transport.no_ssl_peer_verification: false` explicit in your Kitchen
+  configuration to verify the server certificate.
+- `KITCHEN_WINRM_PORT` optionally supplies a non-default guest listener port.
+- `VBOXMANAGE` optionally selects the VirtualBox executable.
+
+```sh
+bundle install
+cd examples/windows
+bundle exec kitchen test --destroy always
+```
+
+To check recovery, export a disposable copy of the smoke box with the WinRM
+service disabled (`Set-Service WinRM -StartupType Disabled` in elevated
+PowerShell). Run `bundle exec kitchen create` with the normal credentials and
+wait for readiness to fail. Open the imported clone in the VirtualBox console
+and run the following in elevated PowerShell.
+
+```powershell
+Set-Service WinRM -StartupType Manual
+Start-Service WinRM
+winrm enumerate winrm/config/listener
+```
+
+Check that the expected listener is present, then rerun
+`bundle exec kitchen create` to reconnect to the same VM. Run
+`bundle exec kitchen converge`, `bundle exec kitchen verify` and
+`bundle exec kitchen destroy`. To test cleanup after a listener outage, run
+`bundle exec kitchen destroy` immediately after the failed create. Destroy
+the VM before changing the configured transport or guest listener port.
+
+### Live Windows CI
+
+GitHub Actions runs the live smoke on pushes to `main` that change the Windows
+example, driver, runtime dependencies or live workflow. For a pull request,
+use **Run workflow** and select a branch in the upstream repository. While
+the workflow is being introduced, a matching push to `codex/virtualbox-winrm`
+with `[winrm-smoke]` in its head commit message also opts in.
+
+The job checks hardware virtualisation and starts a probe VM on hosted Ubuntu
+x86-64 before downloading the
+[Windows Server 2022 amd64 VirtualBox box](https://vagrantcloud.com/gusztavvargadr/boxes/windows-server-2022-standard/versions/2607.0.0/providers/virtualbox/amd64/vagrant.box).
+The catalogue SHA-256 is:
+
+```text
+3fa63a1d7dd6ff40e679ed0e968613a7da5b280ecef264e53edd3e0f514636d9
+```
+
+The workflow uses the publisher's public test account on an ephemeral runner.
+For a different trusted box, set both repository variables
+`KITCHEN_WINDOWS_BOX_URL` and `KITCHEN_WINDOWS_BOX_SHA256` and set the
+`KITCHEN_WINRM_USERNAME` and `KITCHEN_WINRM_PASSWORD` secrets if needed.
+The script validates the archive and guest architecture, requires WinRM to
+reject an incorrect password, and destroys the guest after either outcome.
+
+## Clone a registered VirtualBox VM
+
+```yaml
+driver:
+  name: virtualbox
+  source_vm: Ubuntu 24.04 template
+```
+
+Set `source_vm` to the exact name or UUID of a registered, powered-off VM
+instead of setting `box`. Keep the source powered off while Kitchen creates
+the full clone. Kitchen starts the clone and removes only the clone on
+`kitchen destroy`. If VirtualBox leaves files after a failed clone, run
+`kitchen destroy` before retrying.
+
+For templates without the Bento guest bootstrap setup, configure
+`transport.ssh_key` or `transport.password` for an existing SSH user.
+
+Use a trusted template with test data and credentials. The clone copies the
+guest disk, including any credentials stored in it. Kitchen removes inherited
+shared folders, disables extra network adapters, USB controllers, remote
+display, clipboard sharing and drag-and-drop, and configures loopback SSH
+forwarding. Review any other host integrations on the template before using it.
+
+### Linked clones
+
+```yaml
+driver:
+  name: virtualbox
+  source_vm: Ubuntu 24.04 template
+  source_snapshot: clean install
+```
+
+Set `source_snapshot` to an existing snapshot name or UUID from the registered
+source VM. Use a trusted snapshot taken while the VM was powered off, and keep
+the source powered off during creation. If the snapshot is missing or contains
+saved runtime state, select a powered-off snapshot or create one in VirtualBox
+before retrying. Use the snapshot UUID if names are duplicated.
+
+Linked clones require `source_vm`. To use a box archive or catalog entry,
+remove `source_snapshot` and `source_vm` and configure `box`.
+Omit `source_snapshot` to make a full clone of the registered VM.
+
+The clone writes to its own differencing disks and depends on the source
+snapshot's disk chain. Keep the source VM, snapshot and disks in place until
+all linked clones have been destroyed. `kitchen destroy` removes the clone
+and its files. Run it before changing the source or snapshot for an existing
+Kitchen instance or cleaning up a failed creation.
+
 ## Networking
 
 By default, Kitchen uses a random loopback TCP port to reach the guest over SSH.
+Private networks require the SSH transport.
 To expose another guest TCP service on the host and connect guests on a private
 VirtualBox internal network, configure either or both options:
 
@@ -120,7 +264,8 @@ driver:
   already configure its private adapter.
 
 SSH continues to use the first adapter and its loopback NAT forward.
-By default, secondary adapters retain their imported settings. With
+By default, imported VMs retain their secondary adapters and registered-source
+clones have secondary adapters disabled. With
 `private_network` configured, Kitchen replaces adapter 2's attachment and
 disables adapters 3–8 so inherited connections cannot bypass the private network.
 To change private networking for an existing VM or change forwarding while it

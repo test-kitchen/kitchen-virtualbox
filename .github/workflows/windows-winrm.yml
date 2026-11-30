@@ -1,0 +1,84 @@
+---
+name: Live Windows WinRM
+
+"on":
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - codex/virtualbox-winrm
+    paths:
+      - '.github/workflows/windows-winrm.yml'
+      - 'examples/windows/**'
+      - 'lib/**'
+      - 'exe/**'
+      - 'Gemfile*'
+      - '*.gemspec'
+      - 'Rakefile'
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    if: >-
+      github.repository == 'test-kitchen/kitchen-virtualbox' &&
+      (github.ref == 'refs/heads/main' ||
+       (github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/')) ||
+       (github.event_name == 'push' && github.ref == 'refs/heads/codex/virtualbox-winrm' &&
+        contains(github.event.head_commit.message, '[winrm-smoke]')))
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        guest: [windows-server-2022-amd64]
+    runs-on: ubuntu-26.04
+    concurrency:
+      group: live-winrm-virtualbox-server-2022
+    env:
+      BUNDLE_WITHOUT: development:smoke
+    steps:
+      - name: Check hosted hardware virtualisation
+        run: |
+          lscpu
+          test -c /dev/kvm
+          sudo python3 -c 'import fcntl; assert fcntl.ioctl(open("/dev/kvm", "rb"), 0xAE00, 0) == 12'
+      - name: Install and start VirtualBox
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential libarchive-tools "linux-headers-$(uname -r)"
+          package=virtualbox-7.2_7.2.22-175245~Ubuntu~noble_amd64.deb
+          curl --fail --silent --show-error --proto '=https' \
+            --output "$package" "https://download.virtualbox.org/virtualbox/7.2.22/$package"
+          printf '%s  %s\n' 426f192dc4515cd02a687a39408c0b6b0d7741de77ff7c345efd92e6090c96ee "$package" |
+            sha256sum --check
+          if ! sudo apt-get install -y --no-install-recommends "./$package"; then
+            sudo cat /var/log/vbox-setup.log || true
+            exit 1
+          fi
+          sudo modprobe vboxdrv
+          VBoxManage --version
+          probe=kitchen-host-probe
+          VBoxManage createvm --name "$probe" --register
+          trap 'VBoxManage controlvm "$probe" poweroff || true; VBoxManage unregistervm "$probe" --delete' EXIT
+          VBoxManage modifyvm "$probe" --memory 512
+          VBoxManage startvm "$probe" --type headless
+      - name: Make room for the Windows appliance
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          df -h "${RUNNER_TEMP}"
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '4.0'
+          bundler-cache: true
+      - name: Test ${{ matrix.guest }} on virtualbox
+        env:
+          KITCHEN_WINDOWS_BOX_URL: ${{ vars.KITCHEN_WINDOWS_BOX_URL || 'https://vagrantcloud.com/gusztavvargadr/boxes/windows-server-2022-standard/versions/2607.0.0/providers/virtualbox/amd64/vagrant.box' }}
+          KITCHEN_WINDOWS_BOX_SHA256: ${{ vars.KITCHEN_WINDOWS_BOX_SHA256 || '3fa63a1d7dd6ff40e679ed0e968613a7da5b280ecef264e53edd3e0f514636d9' }}
+          KITCHEN_WINDOWS_BOX_ARCH: amd64
+          KITCHEN_WINRM_USERNAME: ${{ secrets.KITCHEN_WINRM_USERNAME || 'vagrant' }}
+          KITCHEN_WINRM_PASSWORD: ${{ secrets.KITCHEN_WINRM_PASSWORD || 'vagrant' }}
+        run: bash examples/windows/ci-smoke.sh
