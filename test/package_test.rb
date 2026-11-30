@@ -111,6 +111,34 @@ class PackageTest < Minitest::Test
     assert_empty(Dir.glob(File.join(@root, ".virtualbox-package-*")))
   end
 
+  def test_packages_bios_without_the_default_nvram_file
+    nvram = File.join(@vm_dir, "source.nvram")
+    mock_export(firmware: "BIOS", nvram: nvram) { |appliance| write_appliance(appliance) }
+
+    assert_equal(@output, @driver.package(@state))
+    refute_path_exists(nvram)
+  end
+
+  def test_refuses_missing_efi_or_non_default_nvram
+    [
+      ["EFI", File.join(@vm_dir, "source.nvram")],
+      ["BIOS", File.join(@root, "external.nvram")],
+    ].each do |firmware, nvram|
+      mock_export(firmware: firmware, nvram: nvram)
+      assert_refused(@state, /Package requires VM-owned disks/)
+      refute_path_exists(@output)
+    end
+  end
+
+  def test_refuses_a_dangling_symlink_at_the_default_bios_nvram_path
+    nvram = File.join(@vm_dir, "source.nvram")
+    File.symlink(File.join(@root, "missing.nvram"), nvram)
+    mock_export(firmware: "BIOS", nvram: nvram)
+
+    assert_refused(@state, /Package requires VM-owned disks/)
+    refute_path_exists(@output)
+  end
+
   def test_refuses_host_bound_settings_in_the_export
     hardware = nil
     mock_export { |appliance| write_appliance(appliance, hardware: hardware) }
@@ -188,9 +216,11 @@ class PackageTest < Minitest::Test
     XML
   end
 
-  def mock_export(disk_name: "source.vdi", extra_medium_info: "", before_import: nil, &export)
+  def mock_export(disk_name: "source.vdi", extra_medium_info: "", before_import: nil, firmware: nil, nvram: nil, &export)
     disk = File.join(@vm_dir, disk_name)
+    config = File.join(@vm_dir, "source.vbox")
     File.write(disk, "source disk")
+    File.write(config, "source VM configuration")
     @driver.define_singleton_method(:vbox) do |*args|
       case args.first
       when "list"
@@ -199,6 +229,9 @@ class PackageTest < Minitest::Test
         <<~INFO
           name="source"
           VMState="poweroff"
+          CfgFile="#{config}"
+          firmware="#{firmware}"
+          NvramFile="#{nvram}"
           storagecontrollername0="SATA"
           "SATA-0-0"="#{disk}"
           "SATA-ImageUUID-0-0"="#{PackageTest::TOKEN}"
