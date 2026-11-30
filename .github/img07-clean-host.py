@@ -154,6 +154,12 @@ echo IMG07_TEMPLATE_KEYS_REMOVED"""
          "--vrde-property", f"Security/ServerCertificate={root}/fixture-server-cert.pem",
          "--vrde-property", f"Security/ServerPrivateKey={root}/fixture-server-key.pem")
     before_info = vbox("showvminfo",source_identity["uuid"],"--machinereadable")
+    print("SOURCE attached media and controller entries:", flush=True)
+    for entry in before_info.splitlines():
+        match = re.match(r'^(CfgFile|NvramFile|storagecontrollername[0-9]+|"[^"]+-[0-9]+-[0-9]+")="(.*)"$', entry)
+        if match:
+            path = Path(match[2])
+            print(f"{entry} file_exists={path.is_file()} resolved={path.resolve()}", flush=True)
     cfg = Path(re.search(r'^CfgFile="([^"]+)"$', before_info, re.M)[1])
     before_config = cfg.read_bytes()
     before_state = state_path(source,source_name).read_bytes()
