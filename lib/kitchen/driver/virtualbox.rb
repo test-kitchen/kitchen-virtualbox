@@ -73,6 +73,7 @@ module Kitchen
         source = config[:source_vm]
         snapshot = config[:source_snapshot]
         validate_clone_source(source, snapshot)
+        validate_remote_box if source.nil?
         size = config[:disk_size_mib]
         unless size.nil? || (size.is_a?(Integer) && size > 0)
           raise ActionFailed, "VirtualBox driver.disk_size_mib must be a positive integer"
@@ -398,20 +399,39 @@ module Kitchen
       end
 
       def validate_clone_source(source, snapshot)
-        unless snapshot.nil? || (snapshot.is_a?(String) && !snapshot.strip.empty? && source && config[:box].nil?)
-          raise ActionFailed, "Set driver.source_snapshot to an existing snapshot name or UUID with driver.source_vm and without driver.box"
+        unless snapshot.nil? || (snapshot.is_a?(String) && !snapshot.strip.empty? && source && !vm_box_configured?)
+          raise ActionFailed, "Set driver.source_snapshot to an existing snapshot name or UUID with driver.source_vm and without driver.box, driver.box_url or driver.box_url_template"
         end
 
         validate_source_vm(source)
       end
 
       def validate_source_vm(source)
-        unless source.nil? || (source.is_a?(String) && !source.strip.empty? && config[:box].nil?)
-          raise ActionFailed, "Set driver.source_vm to a registered VirtualBox VM name or UUID without driver.box"
+        unless source.nil? || (source.is_a?(String) && !source.strip.empty? && !vm_box_configured?)
+          raise ActionFailed, "Set driver.source_vm to a registered VirtualBox VM name or UUID without driver.box, driver.box_url or driver.box_url_template"
         end
       end
 
+      def vm_box_configured?
+        return box_configured? if respond_to?(:box_configured?, true)
+
+        !config[:box].nil? || remote_box_options?
+      end
+
+      def validate_remote_box
+        return validate_remote_box_source("virtualbox") if respond_to?(:validate_remote_box_source, true)
+        return false unless remote_box_options?
+
+        raise ActionFailed, "driver.box_url and driver.box_url_template require Test Kitchen with direct box URL support"
+      end
+
+      def remote_box_options?
+        !config[:box_url].nil? || !config[:box_url_template].nil?
+      end
+
       def validate_box
+        return if validate_remote_box
+
         box = config[:box]
         if box.is_a?(Hash)
           manifest = config[:box_manifest] || ENV[Box::Catalog::ENV_KEY]

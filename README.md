@@ -58,6 +58,28 @@ Catalog-backed boxes are copied to the local Kitchen cache. Use
 `kitchen box prune --dry-run` to see unused archives and their size. Run
 `kitchen destroy` to release a VM's cache lease.
 
+## Download a remote box
+
+With a Test Kitchen version that supports direct box URLs, set
+`driver.box_url` on the platform that uses the archive. Kitchen downloads
+the VirtualBox `.box` before importing it. Add `driver.box_sha256` if you
+have an expected checksum.
+
+```yaml
+driver:
+  name: virtualbox
+
+platforms:
+  - name: ubuntu-24.04
+    driver:
+      box_url: https://boxes.example.org/ubuntu-24.04-virtualbox-arm64.box
+```
+
+A shared `driver.box_url_template` can build URLs from per-platform
+settings such as `box_version`. Use a platform's `box_url` to override
+the template. See the [Test Kitchen box documentation](https://kitchen.ci/docs/commands/box/)
+for the template variables and shared server settings.
+
 ## Windows over WinRM
 
 Use a trusted Windows VirtualBox `.box` with one enabled network adapter,
@@ -192,7 +214,7 @@ saved runtime state, select a powered-off snapshot or create one in VirtualBox
 before retrying. Use the snapshot UUID if names are duplicated.
 
 Linked clones require `source_vm`. To use a box archive or catalog entry,
-remove `source_snapshot` and `source_vm` and configure `box`.
+remove `source_snapshot` and `source_vm` and configure the box source.
 Omit `source_snapshot` to make a full clone of the registered VM.
 
 The clone writes to its own differencing disks and depends on the source
