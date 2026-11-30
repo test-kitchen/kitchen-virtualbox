@@ -13,6 +13,14 @@
       "matchPackageNames": ["ruby"],
       "matchFileNames": [".github/workflows/lint.yml", ".github/workflows/publish.yml"],
       "allowedVersions": "~> 3.4.0"
+    },
+    {
+      "description": "Keep the Windows smoke runner on the release targeted by the Oracle VirtualBox package",
+      "matchManagers": ["github-actions"],
+      "matchDatasources": ["github-runners"],
+      "matchPackageNames": ["ubuntu"],
+      "matchFileNames": [".github/workflows/windows-winrm.yml"],
+      "enabled": false
     }
   ]
 }
