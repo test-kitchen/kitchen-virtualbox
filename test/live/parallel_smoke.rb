@@ -21,7 +21,7 @@ def run!(*command, success: true)
   output
 end
 
-def inspect_guest!(kitchen, name, uuid, vbox, address)
+def inspect_guest!(kitchen, name, uuid, vbox, address:, network:)
   output = run!(kitchen, "exec", name, "-c", <<~SH)
     printf 'SMOKE_ID='
     cat /etc/machine-id
@@ -39,6 +39,10 @@ def inspect_guest!(kitchen, name, uuid, vbox, address)
   raise "Missing private address for #{name}: #{addresses.inspect}" unless addresses.include?("#{address}/24")
 
   info = run!(vbox, "showvminfo", uuid, "--machinereadable")
+  unless info.lines(chomp: true).include?('nic2="intnet"') && info.lines(chomp: true).include?("intnet2=\"#{network}\"")
+    raise "VirtualBox private adapter for #{name} is not attached to #{network}"
+  end
+
   expected_macs = info.scan(/^macaddress[12]="([0-9A-F]{12})"$/).flatten.map(&:downcase)
   unless expected_macs.size == 2 && expected_macs.uniq.size == 2 && macs.sort == expected_macs.sort
     raise "Guest and VirtualBox adapter MACs differ for #{name}: #{macs.inspect}, #{expected_macs.inspect}"
@@ -110,7 +114,7 @@ begin
       raise "VM UUIDs or endpoints are not independent" unless ids.uniq.size == 2 && ports.uniq.size == 2 && states.all? { |s| s.fetch("hostname") == "127.0.0.1" }
 
       guests = names.first(2).zip(ids, [alpha_address, beta_address]).map do |name, id, address|
-        inspect_guest!(kitchen, name, id, vbox, address)
+        inspect_guest!(kitchen, name, id, vbox, address: address, network: network)
       end
       run!(kitchen, "create", names.last, success: false)
       log = File.read(".kitchen/logs/#{names.last}.log")
@@ -123,7 +127,8 @@ begin
         raise "Isolated VM reused a management endpoint or UUID"
       end
 
-      guests << inspect_guest!(kitchen, names.last, isolated.fetch("virtualbox_uuid"), vbox, collision_address)
+      guests << inspect_guest!(kitchen, names.last, isolated.fetch("virtualbox_uuid"), vbox,
+        address: collision_address, network: "#{network}-isolated")
       machine_ids, guest_macs = guests.transpose
       unless machine_ids.uniq.size == 3 && guest_macs.flatten.uniq.size == 6
         raise "Guest identities are not independent: #{guests.inspect}"
@@ -166,6 +171,11 @@ begin
         e
       end
       raise "Cleanup failed for #{failures.size} instance(s)" unless failures.empty?
+
+      names.each do |name|
+        state_path = ".kitchen/#{name}.yml"
+        raise "Kitchen state remains: #{state_path}" if File.exist?(state_path) || File.symlink?(state_path)
+      end
 
       registered = run!(vbox, "list", "vms")
       registered_media = run!(vbox, "list", "hdds")
