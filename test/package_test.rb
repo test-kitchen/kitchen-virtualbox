@@ -91,6 +91,37 @@ class PackageTest < Minitest::Test
     assert_empty(Dir.glob(File.join(@root, ".virtualbox-package-*")))
   end
 
+  def test_records_the_virtual_machine_architecture_with_shared_packaging
+    [
+      ["ARM", nil, "arm64"],
+      %w{x86 on amd64},
+      ["x86", "off", nil],
+    ].each do |platform, long_mode, architecture|
+      mock_export(platform: platform, long_mode: long_mode) { |appliance| write_appliance(appliance) }
+      assert_equal(@output, @driver.package(@state))
+      metadata = JSON.parse(IO.popen(["/usr/bin/tar", "-xOf", @output, "metadata.json"], &:read))
+      expected = { "provider" => "virtualbox" }
+      expected["architecture"] = architecture if defined?(Kitchen::Box::Package) && architecture
+      assert_equal(expected, metadata)
+      File.delete(@output)
+    end
+  end
+
+  def test_refuses_source_identity_changes_after_archive_creation
+    mock_export { |appliance| write_appliance(appliance) }
+    state_file = Kitchen::StateFile.new(@root, "source")
+    changed_state = @state.merge(virtualbox_uuid: SecureRandom.uuid)
+    command = @driver.method(:command)
+    @driver.define_singleton_method(:command) do |*args, **options|
+      command.call(*args, **options)
+      state_file.write(changed_state) if args.first == "/usr/bin/tar"
+    end
+
+    assert_refused(@state, /VirtualBox instance changed while packaging it/)
+    refute_path_exists(@output)
+    assert_empty(Dir.glob(File.join(@root, ".{kitchen,virtualbox}-package-*")))
+  end
+
   def test_preserves_existing_output
     File.write(@output, "existing box")
     assert_refused(@state, /Package already exists/)
@@ -216,7 +247,8 @@ class PackageTest < Minitest::Test
     XML
   end
 
-  def mock_export(disk_name: "source.vdi", extra_medium_info: "", before_import: nil, firmware: nil, nvram: nil, &export)
+  def mock_export(disk_name: "source.vdi", extra_medium_info: "", before_import: nil, firmware: nil, nvram: nil,
+    platform: "ARM", long_mode: nil, &export)
     disk = File.join(@vm_dir, disk_name)
     config = File.join(@vm_dir, "source.vbox")
     File.write(disk, "source disk")
@@ -229,6 +261,8 @@ class PackageTest < Minitest::Test
         <<~INFO
           name="source"
           VMState="poweroff"
+          platformArchitecture="#{platform}"
+          longmode="#{long_mode}"
           CfgFile="#{config}"
           firmware="#{firmware}"
           NvramFile="#{nvram}"
