@@ -16,23 +16,8 @@ temporary Kitchen state and requires a box with the Bento `vagrant` account.
 
 ## Verify a release
 
-Before the first public release, register a
-[pending trusted publisher](https://guides.rubygems.org/trusted-publishing/pushing-a-new-gem/)
-in the RubyGems account that will own the gem.
-
-| RubyGems field | Value |
-| --- | --- |
-| Gem name | `kitchen-virtualbox` |
-| Repository owner | `test-kitchen` |
-| Repository name | `kitchen-virtualbox` |
-| Workflow filename | `publish.yml` |
-| Environment | `rubygems` |
-
-Restrict the `rubygems` GitHub Actions environment to the `main` branch and
-set its `RUBYGEMS_OWNER_ID` variable to the account ID shown on the Pending
-Trusted Publishers page.
-RubyGems converts the pending publisher after the first successful push. The
-owner ID is only required for that first push.
+The release workflow uses the organisation's `RUBYGEMS_API_KEY` secret to
+publish the gem to RubyGems.org.
 
 After Release Please creates the tag, check the release workflow's GitHub
 Packages and RubyGems publication steps. Once the version is listed on
