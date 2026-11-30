@@ -122,6 +122,7 @@ begin
       if isolated.fetch("hostname") != "127.0.0.1" || ports.include?(isolated.fetch("port")) || ids.include?(isolated.fetch("virtualbox_uuid"))
         raise "Isolated VM reused a management endpoint or UUID"
       end
+
       guests << inspect_guest!(kitchen, names.last, isolated.fetch("virtualbox_uuid"), vbox, collision_address)
       machine_ids, guest_macs = guests.transpose
       unless machine_ids.uniq.size == 3 && guest_macs.flatten.uniq.size == 6
