@@ -55,10 +55,11 @@ jobs:
           gem build kitchen-virtualbox.gemspec --output "$RUNNER_TEMP/kitchen-virtualbox.gem"
           gem install --local "$RUNNER_TEMP/kitchen-virtualbox.gem" --no-document
 
-      - name: Download the public Bento fixture and Vagrant test key
+      - name: Download the checksummed Canonical fixture and Vagrant test key
         run: |
-          curl -fsSL --proto '=https' --retry 3 --output "$RUNNER_TEMP/bento.box" \
-            https://vagrantcloud.com/bento/boxes/ubuntu-24-04/versions/202510.26.0/providers/virtualbox/amd64/vagrant.box
+          curl -fsSL --proto '=https' --retry 3 --output "$RUNNER_TEMP/jammy.box" \
+            https://cloud-images.ubuntu.com/jammy/20261025/jammy-server-cloudimg-amd64-vagrant.box
+          printf '%s  %s\n' c84b4f79526694d22fb2df3cde665c4af93ce319bc7ad87320a9a390c1d384c8 "$RUNNER_TEMP/jammy.box" | sha256sum --check
           curl -fsSL --proto '=https' --retry 3 --output "$RUNNER_TEMP/vagrant-test-key" \
             https://raw.githubusercontent.com/hashicorp/vagrant/2a46a82b39d8f1a3a32afac04a719a27c85318a0/keys/vagrant
           chmod 600 "$RUNNER_TEMP/vagrant-test-key"
@@ -68,6 +69,6 @@ jobs:
         run: |
           export GEM_HOME="$RUNNER_TEMP/img07-gems"
           export GEM_PATH="$GEM_HOME"
-          export IMG07_BOX="$RUNNER_TEMP/bento.box"
+          export IMG07_BOX="$RUNNER_TEMP/jammy.box"
           export IMG07_SSH_KEY="$RUNNER_TEMP/vagrant-test-key"
           python3 -u .github/img07-clean-host.py
