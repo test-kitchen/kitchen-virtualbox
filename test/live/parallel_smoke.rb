@@ -21,12 +21,47 @@ def run!(*command, success: true)
   output
 end
 
+def inspect_guest!(kitchen, name, uuid, vbox, address)
+  output = run!(kitchen, "exec", name, "-c", <<~SH)
+    printf 'SMOKE_ID='
+    cat /etc/machine-id
+    for mac in /sys/class/net/*/address; do
+      case "$mac" in */lo/address) continue ;; esac
+      printf 'SMOKE_MAC='
+      cat "$mac"
+    done
+    ip -o -4 addr show | awk '{print "SMOKE_ADDRESS=" $4}'
+  SH
+  machine_id = output[/SMOKE_ID=([0-9a-f]{32})/, 1]
+  macs = output.scan(/SMOKE_MAC=([0-9a-f:]+)/).flatten.map { |mac| mac.delete(":") }
+  addresses = output.scan(%r{SMOKE_ADDRESS=([0-9./]+)}).flatten
+  raise "Missing guest machine ID for #{name}" unless machine_id
+  raise "Missing private address for #{name}: #{addresses.inspect}" unless addresses.include?("#{address}/24")
+
+  info = run!(vbox, "showvminfo", uuid, "--machinereadable")
+  expected_macs = info.scan(/^macaddress[12]="([0-9A-F]{12})"$/).flatten.map(&:downcase)
+  unless expected_macs.size == 2 && expected_macs.uniq.size == 2 && macs.sort == expected_macs.sort
+    raise "Guest and VirtualBox adapter MACs differ for #{name}: #{macs.inspect}, #{expected_macs.inspect}"
+  end
+
+  [machine_id, macs]
+end
+
+def verify_private_ping!(kitchen, name, source, target, expected_exit:)
+  output = run!(kitchen, "exec", name, "-c",
+    "ping -I #{source} -c 2 -W 1 #{target}; printf 'SMOKE_PING_EXIT=%s\\n' \"$?\"")
+  actual_exit = output[/SMOKE_PING_EXIT=(\d+)/, 1]
+  raise "Private ping from #{name} (#{source}) to #{target} returned #{actual_exit.inspect}, expected #{expected_exit}" unless actual_exit == expected_exit.to_s
+end
+
 dir = Dir.mktmpdir("kitchen-vbox-parallel-")
 cleaned = false
 begin
   Dir.chdir(dir) do
     listener = TCPServer.new("127.0.0.1", 0)
     port = listener.addr[1]
+    network = File.basename(dir)
+    alpha_address, beta_address, collision_address = %w{192.0.2.31 192.0.2.32 192.0.2.33}
     File.write("kitchen.yml", <<~YAML)
       driver:
         name: virtualbox
@@ -41,14 +76,24 @@ begin
         - name: linux
       suites:
         - name: alpha
+          driver:
+            private_network: #{network}
+            private_address: #{alpha_address}/24
         - name: beta
+          driver:
+            private_network: #{network}
+            private_address: #{beta_address}/24
         - name: collision
           driver:
+            private_network: #{network}-isolated
+            private_address: #{collision_address}/24
             port_forward: { host_port: #{port}, guest_port: 8080 }
     YAML
     names = %w{alpha-linux beta-linux collision-linux}
     begin
       run!(vbox, "--version")
+      # Connect to the host service before exercising concurrent VM operations.
+      run!(vbox, "list", "vms")
       # Separate Kitchen processes ensure both create actions overlap.
       threads = names.first(2).map { |name| Thread.new { run!(kitchen, "create", name) } }
       failures = threads.filter_map do |thread|
@@ -64,16 +109,8 @@ begin
       ports = states.map { |state| state.fetch("port") }
       raise "VM UUIDs or endpoints are not independent" unless ids.uniq.size == 2 && ports.uniq.size == 2 && states.all? { |s| s.fetch("hostname") == "127.0.0.1" }
 
-      guests = names.first(2).map do |name|
-        output = run!(kitchen, "exec", name, "-c", "printf 'SMOKE_ID='; cat /etc/machine-id; printf 'SMOKE_MAC='; cat /sys/class/net/*/address; cat /etc/os-release; uname -a")
-        output.scan(/SMOKE_(?:ID|MAC)=([0-9a-f:]+)/).flatten
-      end
-      raise "Guest identities are not independent: #{guests.inspect}" unless guests.all? { |g| g.size == 2 } && guests.transpose.all? { |values| values.uniq.size == 2 }
-
-      ids.each_with_index do |id, index|
-        info = run!(vbox, "showvminfo", id, "--machinereadable")
-        mac = info[/^macaddress1="([0-9A-F]+)"$/, 1]
-        raise "Guest MAC does not match VirtualBox" unless mac && mac.downcase == guests[index][1].delete(":")
+      guests = names.first(2).zip(ids, [alpha_address, beta_address]).map do |name, id, address|
+        inspect_guest!(kitchen, name, id, vbox, address)
       end
       run!(kitchen, "create", names.last, success: false)
       log = File.read(".kitchen/logs/#{names.last}.log")
@@ -81,6 +118,22 @@ begin
 
       listener.close
       run!(kitchen, "create", names.last)
+      isolated = YAML.safe_load_file(".kitchen/#{names.last}.yml")
+      if isolated.fetch("hostname") != "127.0.0.1" || ports.include?(isolated.fetch("port")) || ids.include?(isolated.fetch("virtualbox_uuid"))
+        raise "Isolated VM reused a management endpoint or UUID"
+      end
+      guests << inspect_guest!(kitchen, names.last, isolated.fetch("virtualbox_uuid"), vbox, collision_address)
+      machine_ids, guest_macs = guests.transpose
+      unless machine_ids.uniq.size == 3 && guest_macs.flatten.uniq.size == 6
+        raise "Guest identities are not independent: #{guests.inspect}"
+      end
+
+      verify_private_ping!(kitchen, names[0], alpha_address, beta_address, expected_exit: 0)
+      verify_private_ping!(kitchen, names[1], beta_address, alpha_address, expected_exit: 0)
+      names.first(2).zip([alpha_address, beta_address]).each do |name, address|
+        verify_private_ping!(kitchen, name, address, collision_address, expected_exit: 1)
+        verify_private_ping!(kitchen, names.last, collision_address, address, expected_exit: 1)
+      end
       names.first(2).each_with_index do |name, index|
         output = run!(kitchen, "exec", name, "-c", "cat /etc/machine-id")
         raise "Guest changed after retry" unless output.include?(guests[index][0])
