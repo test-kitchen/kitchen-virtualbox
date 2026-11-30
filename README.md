@@ -370,7 +370,7 @@ Set `VBOXMANAGE` if the VirtualBox CLI is outside `PATH`.
 With a local Bento Ubuntu box, run the opt-in live isolation check:
 
 ```sh
-KITCHEN_VIRTUALBOX_UBUNTU_BOX=/absolute/path/to/ubuntu.box bundle exec ruby examples/parallel-smoke.rb
+KITCHEN_VIRTUALBOX_UBUNTU_BOX=/absolute/path/to/ubuntu.box bundle exec ruby test/live/parallel_smoke.rb
 ```
 
 It starts two Kitchen instances concurrently, checks their VM and guest
