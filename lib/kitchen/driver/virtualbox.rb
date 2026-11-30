@@ -3,7 +3,6 @@
 
 require "digest" unless defined?(Digest)
 require "fileutils" unless defined?(FileUtils)
-require "ipaddr" unless defined?(IPAddr)
 require "kitchen"
 require "kitchen/box/local_archive"
 require "kitchen/box/source"
@@ -12,10 +11,10 @@ require "kitchen/state_file"
 require "mixlib/shellout" unless defined?(Mixlib::ShellOut)
 require "rexml/document" unless defined?(REXML::Document)
 require "securerandom" unless defined?(SecureRandom)
-require "socket" unless defined?(Socket)
 require "tempfile" unless defined?(Tempfile)
 require "time" unless defined?(Time.zone_offset)
 require "tmpdir" unless defined?(Dir.mktmpdir)
+require_relative "virtualbox/network"
 require_relative "virtualbox/owned_media"
 require_relative "virtualbox/package"
 
@@ -49,6 +48,7 @@ module Kitchen
       private_constant :MANAGED_SHARE_NAME_PATTERN
 
       include Box::Source
+      include VirtualboxNetwork
       include VirtualboxOwnedMedia
       include VirtualboxPackage
 
@@ -80,10 +80,6 @@ module Kitchen
 
         forward_ports = configured_forward_ports
         private_network, private_address = private_network_settings
-        if winrm? && private_network
-          raise ActionFailed, "VirtualBox private networking requires the SSH transport"
-        end
-
         folders = synced_folders
         prepare_state(state)
         if source.nil? && state[:virtualbox_uuid] == state[:virtualbox_token]
@@ -735,191 +731,44 @@ module Kitchen
         end
       end
 
-      def configured_forward_ports
-        forward = config[:port_forward]
-        return if forward.nil?
-
-        ports = forward.values_at(:host_port, :guest_port) if forward.is_a?(Hash)
-        unless ports && ports.all? { |port| port.is_a?(Integer) && (1..65535).cover?(port) }
-          raise ActionFailed, "VirtualBox driver.port_forward requires integer host_port and guest_port in 1..65535"
-        end
-
-        ports
-      end
-
-      def private_network_settings
-        network = config[:private_network]
-        address = config[:private_address]
-        unless network.nil? || (network.is_a?(String) && /\A[a-zA-Z0-9][a-zA-Z0-9_.-]*\z/.match?(network))
-          raise ActionFailed, "VirtualBox driver.private_network requires an internal network name using letters, digits, dots, underscores or hyphens"
-        end
-        return [network, nil] if address.nil?
-
-        unless network && address.is_a?(String) && %r{\A[\d.]+/(?:[1-9]|[12][0-9]|3[0-2])\z}.match?(address) && IPAddr.new(address).ipv4?
-          raise ActionFailed, "VirtualBox driver.private_address requires an IPv4 CIDR address and driver.private_network"
-        end
-
-        [network, address]
-      rescue IPAddr::InvalidAddressError
-        raise ActionFailed, "VirtualBox driver.private_address requires a valid IPv4 CIDR address"
-      end
-
-      def verify_private_settings(state, actual_network, network, address)
-        applied = state.values_at(:virtualbox_private_network, :virtualbox_private_address)
-        pending = state[:virtualbox_pending_private_settings]
-        # A command may fail before changing the NIC or after VirtualBox has applied it.
-        recorded = [applied, pending].compact.find { |settings| actual_network && settings.first == actual_network }
-        return if recorded.nil? || recorded == [network, address]
-
-        raise ActionFailed, "VirtualBox VM has different private networking settings. Run kitchen destroy and then kitchen create."
-      end
-
       def ensure_running(uuid, state, forward_ports, private_network, private_address, folders)
-        host_port, forwarded_guest_port = forward_ports
-        forward_rule = "kitchen-forward,tcp,127.0.0.1,#{host_port},,#{forwarded_guest_port}" if host_port
         info = vm_info(uuid)
-        if state[:virtualbox_linked_clone] && info.fetch("VMState") == "saved"
+        vm_state = info.fetch("VMState")
+        if state[:virtualbox_linked_clone] && vm_state == "saved"
           raise ActionFailed, "Linked clone has a saved runtime state. Run kitchen destroy and choose a snapshot taken while the source was powered off."
         end
 
-        winrm = winrm?
-        if winrm && info.any? { |key, value| /\Anic(?:[2-9]|[1-9]\d+)\z/.match?(key) && value != "none" }
-          raise ActionFailed, "VirtualBox WinRM requires a box with only its first network adapter enabled"
-        end
-
-        rule_name = winrm ? "kitchen-winrm" : "kitchen-ssh"
-        guest_port = instance.transport[:port] || 22
-        rule_prefix = "#{rule_name},tcp,127.0.0.1,"
-        actual_network = info["intnet2"] if info["nic2"] == "intnet"
-        verify_private_settings(state, actual_network, private_network, private_address)
-        extra_adapters = info.keys.grep(/\Anic[3-8]\z/).reject { |key| info[key] == "none" }
-        recovering = state[:virtualbox_restore_pending]
-        if info.fetch("VMState") == "running"
-          forwarding = forwarding_rules(info)
-          rule = forwarding.find { |value| value.start_with?(rule_prefix) }
-          unless rule && (!winrm || rule.end_with?(",,#{guest_port}"))
-            raise ActionFailed, "Running VirtualBox VM is missing its #{rule_name} forwarding rule for the configured transport. Run kitchen destroy before changing the transport or its guest port."
-          end
-
-          port = Integer(rule.split(",").fetch(3))
-          if recovering && (state[:port] != port || info["nic1"] != "nat" || rule != "#{rule_prefix}#{port},,#{guest_port}")
+        verify_network_adapters(state, info, private_network, private_address)
+        booting = vm_state != "running"
+        if booting
+          if state[:virtualbox_restore_pending] && vm_state != "poweroff"
             raise ActionFailed, "Shut down the restored VirtualBox VM before running kitchen create"
           end
 
-          actual_forward = forwarding.find { |value| value.start_with?("kitchen-forward,") }
-          private_mismatch = private_network && (actual_network != private_network || !extra_adapters.empty?)
-          if actual_forward != forward_rule || private_mismatch
-            raise ActionFailed, "Running VirtualBox VM has different networking settings. Run kitchen destroy and then kitchen create."
-          end
-
-          state[:port] = port
-        else
-          if recovering && info["VMState"] != "poweroff"
-            raise ActionFailed, "Shut down the restored VirtualBox VM before running kitchen create"
-          end
-
-          state[:port] = ssh_host_port(host_port)
+          select_transport_port(state, forward_ports)
+          extra_adapters = extra_private_adapters(info)
           # Registered-source clones use the Kitchen token as their VM UUID.
           if uuid == state[:virtualbox_token]
             isolate_clone(uuid, info, Array(state[:virtualbox_managed_shares]),
-              keep_private_adapter: private_network && actual_network == private_network)
+              keep_private_adapter: private_network && private_adapter_network(info) == private_network)
             info = vm_info(uuid)
           end
           configure_shared_folders(uuid, state, folders, info)
-          forwarding_rules(info).each do |existing_rule|
-            vbox("modifyvm", uuid, "--nat-pf1", "delete", existing_rule.split(",").first)
-          end
-          options = ["--nic1", "nat", "--nat-pf1", "#{rule_prefix}#{state[:port]},,#{guest_port}"]
-          options.push("--vrde", "off", "--nat-localhostreachable1", "off") if winrm
-          options.push("--nat-pf1", forward_rule) if forward_rule
-          vbox("modifyvm", uuid, *options)
-          if private_network
-            state[:virtualbox_pending_private_settings] = [private_network, private_address]
-            checkpoint(state)
-            adapters = ["--intnet2", private_network, "--nic2", "intnet", "--cable-connected2", "on"]
-            extra_adapters.each { |key| adapters.push("--#{key}", "none") }
-            vbox("modifyvm", uuid, *adapters)
-          end
-        end
-
-        state[:hostname] = "127.0.0.1"
-        record_private_settings(state, private_network, private_address)
-        unless info.fetch("VMState") == "running"
-          checkpoint_restore(state) if recovering
-          vbox("startvm", uuid, "--type", "headless")
-        end
-      end
-
-      def record_private_settings(state, network, address)
-        pending = state.delete(:virtualbox_pending_private_settings)
-        return if !pending && state.values_at(:virtualbox_private_network, :virtualbox_private_address) == [network, address]
-
-        if network
-          state[:virtualbox_private_network] = network
-          state[:virtualbox_private_address] = address
+          configure_offline_network(uuid, state, info, forward_ports, private_network, private_address, extra_adapters)
         else
-          state.delete(:virtualbox_private_network)
-          state.delete(:virtualbox_private_address)
-        end
-        checkpoint(state)
-      end
-
-      def ssh_host_port(forwarded_port)
-        TCPServer.open("127.0.0.1", 0) do |socket|
-          port = socket.addr[1]
-          return port unless forwarded_port
-
-          if port == forwarded_port
-            return TCPServer.open("127.0.0.1", 0) { |other| other.addr[1] }
-          end
-
-          TCPServer.open("127.0.0.1", forwarded_port, &:close)
-          port
-        end
-      rescue Errno::EADDRINUSE, Errno::EACCES => e
-        raise ActionFailed, "Could not bind VirtualBox port forward on 127.0.0.1:#{forwarded_port}: #{e.message}"
-      end
-
-      def configure_private_address(connection, uuid, address)
-        mac = vm_info(uuid)["macaddress2"]
-        unless mac && /\A\h{12}\z/.match?(mac)
-          raise ActionFailed, "VirtualBox did not report a MAC address for the private adapter"
+          recover_running_network(state, info, forward_ports, private_network)
         end
 
-        formatted_mac = mac.downcase.scan(/../).join(":")
-        connection.execute(<<~SH)
-          set -eu
-          for device in /sys/class/net/*; do
-            [ "$(cat "$device/address")" = "#{formatted_mac}" ] || continue
-            iface=${device##*/}
-            elevate=
-            [ "$(id -u)" -eq 0 ] || elevate="sudo -n"
-            $elevate ip link set dev "$iface" up
-            $elevate ip -4 address replace #{address} dev "$iface"
-            exit 0
-          done
-          echo "VirtualBox private adapter #{formatted_mac} is missing in the guest" >&2
-          exit 1
-        SH
-      end
-
-      def winrm?
-        defined?(Kitchen::Transport::Winrm) && instance.transport.is_a?(Kitchen::Transport::Winrm)
-      end
-
-      def forwarding_rules(info)
-        info.select { |key, _| key.start_with?("Forwarding(") }.values
+        record_network_endpoint(state, private_network, private_address, booting: booting)
+        vbox("startvm", uuid, "--type", "headless") if booting
       end
 
       def isolate_clone(uuid, info, owned_shares, keep_private_adapter:)
         options = %w{--vrde off --clipboard-mode disabled --drag-and-drop disabled
-          --usb-ohci off --usb-ehci off --usb-xhci off --nic-trace1 off --nic1 nat --cable-connected1 on}
+          --usb-ohci off --usb-ehci off --usb-xhci off}
+        options.concat(clone_adapter_options(info, keep_private_adapter: keep_private_adapter))
         info.each do |key, value|
-          if (adapter = /\Anic([0-9]+)\z/.match(key))
-            next if key == "nic2" && keep_private_adapter
-
-            options.push("--#{key}", "none") if adapter[1].to_i > 1 && value != "none"
-          elsif key.start_with?("SharedFolderNameMachineMapping") && !owned_shares.include?(value)
+          if key.start_with?("SharedFolderNameMachineMapping") && !owned_shares.include?(value)
             vbox("sharedfolder", "remove", uuid, "--name=#{value}")
           end
         end

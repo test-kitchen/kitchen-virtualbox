@@ -53,22 +53,49 @@ Dir.mktmpdir("kitchen-virtualbox-restore-") do |root|
   backend = File.join(root, "vbox")
   File.write(backend, <<~RUBY)
     #!#{RbConfig.ruby}
+    require "yaml"
+
+    vm = YAML.safe_load_file("vm.yml") if File.exist?("vm.yml")
     case ARGV
     when ["showvminfo", "#{uuid}", "--machinereadable"]
       puts %Q(name="#{name}")
       puts %Q(UUID="#{uuid}")
       puts %Q(CfgFile="\#{ENV.fetch("VM_CONFIG")}")
-      puts %Q(VMState="\#{ENV.fetch("VM_STATE", "poweroff")}")
+      puts %Q(VMState="\#{vm ? vm.fetch("state") : ENV.fetch("VM_STATE", "poweroff")}")
+      puts 'nic1="nat"'
+      puts %Q(Forwarding(0)="\#{vm.fetch("rule")}") if vm && vm["rule"]
+    when ["modifyvm", "#{uuid}", "--nat-pf1", "delete", "snapshot-ssh"]
+      unless vm.values_at("state", "rule") == ["poweroff", "snapshot-ssh,tcp,127.0.0.1,2222,,22"]
+        abort "Expected the snapshot's existing forwarding rule on a powered-off VM"
+      end
+
+      vm.delete("rule")
+      File.write("vm.yml", YAML.dump(vm))
+    when ["startvm", "#{uuid}", "--type", "headless"]
+      abort "Expected powered-off VM" unless vm.fetch("state") == "poweroff"
+
+      vm["state"] = "running"
+      File.write("vm.yml", YAML.dump(vm))
     when ["snapshot", "#{uuid}", "restore", "#{snapshot}"]
       abort "interrupted restore" if ENV["INTERRUPT_RESTORE"]
       File.write("restored", "#{snapshot}")
+      File.write("vm.yml", YAML.dump("state" => "poweroff", "rule" => "snapshot-ssh,tcp,127.0.0.1,2222,,22"))
     else
-      abort "Unexpected VBoxManage call: \#{ARGV.inspect}"
+      expected = ["modifyvm", "#{uuid}", "--nic1", "nat", "--nat-pf1"]
+      rule_pattern = /\\Akitchen-ssh,tcp,127[.]0[.]0[.]1,\\d+,,22\\z/
+      unless vm && vm.fetch("state") == "poweroff" && ARGV.take(5) == expected &&
+          ARGV.size == 6 && rule_pattern.match?(ARGV.last)
+        abort "Unexpected VBoxManage call: \#{ARGV.inspect}"
+      end
+
+      vm["rule"] = ARGV.last
+      File.write("vm.yml", YAML.dump(vm))
     end
   RUBY
   File.chmod(0o700, backend)
   File.write(File.join(root, "kitchen.yml"), YAML.dump(
-    "driver" => { "name" => "virtualbox", "vboxmanage" => backend },
+    "driver" => { "name" => "virtualbox", "vboxmanage" => backend, "insert_key" => false },
+    "transport" => { "name" => "dummy" },
     "provisioner" => { "name" => "dummy" },
     "platforms" => [{ "name" => "linux" }],
     "suites" => [{ "name" => "default" }]
@@ -108,4 +135,48 @@ Dir.mktmpdir("kitchen-virtualbox-restore-") do |root|
     RbConfig.ruby, "-I", lib, Gem.bin_path("test-kitchen", "kitchen"), "exec", "default-linux", "-c", "true", chdir: root)
   abort "Kitchen exec did not reject the stale endpoint: #{output}" if status.success? || !output.include?("Run kitchen create")
   verify.call(snapshot, nil, changed: true, "KITCHEN_YAML" => "snapshot.yml")
+
+  readiness = File.join(root, "readiness.rb")
+  File.write(readiness, <<~'RUBY')
+    require "kitchen/transport/dummy"
+    require "yaml"
+
+    module RecordReadinessEndpoint
+      def wait_until_ready
+        endpoint = options.values_at(:hostname, :port)
+        actual_rule = YAML.safe_load_file("vm.yml").fetch("rule")
+        unless actual_rule == "kitchen-ssh,tcp,#{endpoint.join(",")},,22"
+          raise Kitchen::ActionFailed, "Transport endpoint did not match the live forwarding rule"
+        end
+
+        File.write("endpoint.yml", YAML.dump(endpoint))
+        raise Kitchen::ActionFailed, "simulated readiness failure" if ENV["FAIL_READINESS"]
+      end
+    end
+
+    Kitchen::Transport::Dummy::Connection.prepend(RecordReadinessEndpoint)
+  RUBY
+
+  vm_file = File.join(root, "vm.yml")
+  create = [RbConfig.ruby, "-I", lib, "-r", readiness, Gem.bin_path("test-kitchen", "kitchen"), "create", "default-linux"]
+  environment = { "KITCHEN_YAML" => "snapshot.yml", "VM_CONFIG" => vm_config }
+  output, status = Open3.capture2e(environment.merge("FAIL_READINESS" => "1"), *create, chdir: root)
+  output += File.read(File.join(root, ".kitchen", "logs", "default-linux.log")) unless status.success?
+  abort "Expected first create to fail in transport readiness: #{output}" if status.success? || !output.include?("simulated readiness failure")
+
+  endpoint_file = File.join(root, "endpoint.yml")
+  endpoint = YAML.safe_load_file(endpoint_file)
+  pending = YAML.safe_load_file(state_file)
+  abort "The failed create did not leave the restored VM running" unless YAML.safe_load_file(vm_file).fetch("state") == "running"
+  abort "The verified loopback endpoint did not survive the failure" unless endpoint.first == "127.0.0.1" &&
+    pending.values_at("hostname", "port") == endpoint && pending["virtualbox_restore_pending"]
+
+  File.delete(endpoint_file)
+  output, status = Open3.capture2e(environment, *create, chdir: root)
+  abort "Retry failed to reconnect to the running restored VM: #{output}" unless status.success?
+
+  recovered = YAML.safe_load_file(state_file)
+  abort "Retry did not retain the restored VM and its verified endpoint" unless recovered["virtualbox_uuid"] == uuid &&
+    recovered.values_at("hostname", "port") == endpoint && YAML.safe_load_file(endpoint_file) == endpoint &&
+    !recovered.key?("virtualbox_restore_pending")
 end
