@@ -25,7 +25,7 @@ module Kitchen
         Dir.mktmpdir(".virtualbox-package-", File.dirname(output)) do |stage|
           appliance = File.join(stage, "box.ovf")
           vbox("export", uuid, "--output", appliance, "--ovf20")
-          files = validate_appliance(appliance, components)
+          files = prepare_appliance(appliance, components)
           vbox("import", appliance, "--dry-run")
 
           File.write(File.join(stage, "metadata.json"), JSON.generate(provider: "virtualbox"))
@@ -115,7 +115,7 @@ module Kitchen
           medium.scan(/\(UUID: ([0-9a-f-]+)\)/i).flatten == [uuid]
       end
 
-      def validate_appliance(appliance, components)
+      def prepare_appliance(appliance, components)
         unless File.file?(appliance) && !File.symlink?(appliance)
           raise ActionFailed, "VirtualBox export did not produce a regular box.ovf"
         end
@@ -127,27 +127,37 @@ module Kitchen
           references.all? { |file| valid_export_file?(appliance, file) }
         raise ActionFailed, "VirtualBox export is missing disk or firmware data" unless valid
 
-        refuse_host_bound_appliance_settings(document)
+        machines = REXML::XPath.match(document, "//vbox:Machine", "vbox" => "http://www.virtualbox.org/ovf/machine")
+        machines.each do |machine|
+          refuse_host_bound_appliance_settings(machine)
+          remove_host_network_settings(machine)
+        end
+        File.open(appliance, "w") { |file| document.write(file) }
         files
       end
 
-      def refuse_host_bound_appliance_settings(document)
-        machines = REXML::XPath.match(document, "//vbox:Machine", "vbox" => "http://www.virtualbox.org/ovf/machine")
-        machines.each do |machine|
-          ports = machine.elements.to_a("Hardware/UART/Port")
-          if ports.any? { |port| !port.attributes["path"].to_s.empty? || %w{RawFile HostPipe HostDevice TCP}.include?(port.attributes["hostMode"]) }
-            raise ActionFailed, "Remove VirtualBox host-connected serial port settings before packaging the VM"
-          end
+      def refuse_host_bound_appliance_settings(machine)
+        ports = machine.elements.to_a("Hardware/UART/Port")
+        if ports.any? { |port| !port.attributes["path"].to_s.empty? || %w{RawFile HostPipe HostDevice TCP}.include?(port.attributes["hostMode"]) }
+          raise ActionFailed, "Remove VirtualBox host-connected serial port settings before packaging the VM"
+        end
 
-          tpm = machine.elements["Hardware/TrustedPlatformModule"]
-          if tpm && (%w{Host Swtpm}.include?(tpm.attributes["type"]) || !tpm.attributes["location"].to_s.empty?)
-            raise ActionFailed, "Remove VirtualBox host TPM or external TPM settings before packaging the VM"
-          end
+        tpm = machine.elements["Hardware/TrustedPlatformModule"]
+        if tpm && (%w{Host Swtpm}.include?(tpm.attributes["type"]) || !tpm.attributes["location"].to_s.empty?)
+          raise ActionFailed, "Remove VirtualBox host TPM or external TPM settings before packaging the VM"
+        end
 
-          logos = machine.elements.to_a("Hardware/Firmware/Logo | Hardware/BIOS/Logo")
-          if logos.any? { |logo| !logo.attributes["imagePath"].to_s.empty? }
-            raise ActionFailed, "Remove the VirtualBox custom firmware logo before packaging the VM"
-          end
+        logos = machine.elements.to_a("Hardware/Firmware/Logo | Hardware/BIOS/Logo")
+        if logos.any? { |logo| !logo.attributes["imagePath"].to_s.empty? }
+          raise ActionFailed, "Remove the VirtualBox custom firmware logo before packaging the VM"
+        end
+      end
+
+      def remove_host_network_settings(machine)
+        machine.elements.each("Hardware/Network/Adapter//NAT/Forwarding", &:remove)
+        credential_properties = %w{Security/ServerCertificate Security/ServerPrivateKey Security/CACertificate}
+        machine.elements.each("Hardware/RemoteDisplay/VRDEProperties/Property") do |property|
+          property.remove if credential_properties.include?(property.attributes["name"])
         end
       end
 

@@ -260,6 +260,9 @@ folders.
 
 Packaging also requires portable virtual hardware. Remove host-connected serial
 ports, host or external TPM settings, and custom firmware logos before export.
+The exported box omits source NAT forwarding rules and remote-display
+certificate and key paths. Prepare the guest to regenerate its SSH host keys
+on first boot before distributing the box.
 
 ## Shared folders
 
