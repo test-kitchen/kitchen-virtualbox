@@ -1,0 +1,33 @@
+---
+name: Remote box integration
+
+"on":
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  remote-box:
+    runs-on: ubuntu-latest
+    env:
+      BUNDLE_WITHOUT: development:smoke
+      TEST_KITCHEN_PATH: ${{ github.workspace }}/kitchen-core
+    steps:
+      - uses: actions/checkout@v7
+      # Keep the driver tests in this repository. Use the merged core revision until URL support is released.
+      - uses: actions/checkout@v7
+        with:
+          repository: test-kitchen/test-kitchen
+          ref: 71068e551a26325550862711c55f2b171a2b9dd7
+          path: kitchen-core
+          persist-credentials: false
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.4'
+          bundler-cache: true
+      - name: Require remote catalog support
+        run: >-
+          bundle exec ruby -r kitchen/box/catalog
+          -e 'abort unless Kitchen::Box::Catalog.method_defined?(:copy_archive)'
+      - run: bundle exec rake test
