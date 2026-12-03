@@ -23,6 +23,7 @@ else
     media[SecureRandom.uuid] = boot
     vm = { "name" => argument("--vmname"), "state" => "poweroff", "uuid" => SecureRandom.uuid,
            "disks" => { "Storage-0-0" => boot, "Storage-1-0" => File.expand_path("external.vdi") } }
+    File.open("imports.log", "a") { |log| log.puts(vm.fetch("uuid")) }
   when "snapshot"
     if vm.key?("snapshot_disks")
       puts 'SnapshotName="snapshot with foreign disk"'

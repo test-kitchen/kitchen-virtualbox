@@ -68,6 +68,24 @@ module Kitchen
         self
       end
 
+      def with_instance_lifecycle
+        path = "#{instance.state_path}.virtualbox.lock"
+        begin
+          FileUtils.mkdir_p(File.dirname(path))
+          lock = File.open(path, File::RDWR | File::CREAT | File::NOFOLLOW, 0o600)
+          unless lock.flock(File::LOCK_EX)
+            raise ActionFailed, "Could not acquire the VirtualBox lifecycle lock for #{instance.name}"
+          end
+        rescue SystemCallError => e
+          raise ActionFailed, "Could not use the VirtualBox lifecycle lock for #{instance.name}: #{e.message}"
+        end
+
+        # Keep the file so waiting processes always lock the same inode.
+        yield
+      ensure
+        lock&.close
+      end
+
       def create(state)
         validate_hardware
         source = config[:source_vm]
