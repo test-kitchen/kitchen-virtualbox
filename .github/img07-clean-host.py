@@ -85,6 +85,7 @@ def inspect_archive(artifact, fixture_port, original_port):
         if path in raw:
             host_paths.append(("literal", "", path))
     print(f"ARCHIVE metadata: {exported_metadata}", flush=True)
+    assert exported_metadata == {"provider": "virtualbox", "architecture": "amd64"}, exported_metadata
     print(f"ARCHIVE host paths: {host_paths}", flush=True)
     print(f"ARCHIVE forwarding elements: {forwards}", flush=True)
     print(f"ARCHIVE fixture ports: SSH {original_port}, extra TCP {fixture_port}", flush=True)
@@ -172,6 +173,7 @@ echo IMG07_TEMPLATE_KEYS_REMOVED"""
          "--vrde-property", f"Security/ServerPrivateKey={root}/fixture-server-key.pem")
     before_info = vbox("showvminfo",source_identity["uuid"],"--machinereadable")
     assert 'firmware="BIOS"' in before_info, before_info
+    assert 'platformArchitecture="x86"' in before_info and 'longmode="on"' in before_info, before_info
     print("PASS source VM uses BIOS firmware", flush=True)
     print("SOURCE attached media and controller entries:", flush=True)
     for entry in before_info.splitlines():

@@ -1,5 +1,5 @@
 ---
-name: IMG-07 clean host smoke
+name: IMG-07 shared publisher AMD64 smoke
 
 "on":
   workflow_dispatch:
@@ -9,12 +9,23 @@ permissions:
 
 jobs:
   smoke:
-    if: github.ref == 'refs/heads/codex/img07-clean-host-smoke'
+    if: github.ref == 'refs/heads/codex/img07-amd64-shared-smoke'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
         with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: bb122d84094a7e7960b6a5c242805c58a634f7d0
+          path: driver
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: test-kitchen/test-kitchen
+          ref: 7bac138afeedd29596740e188b1b6de8a4a9a153
+          path: kitchen-core
           persist-credentials: false
 
       - name: Verify nested hardware virtualisation
@@ -47,12 +58,14 @@ jobs:
         with:
           ruby-version: '3.4.13'
 
-      - name: Install released core and build the merged driver
+      - name: Build and install the pinned core and driver
         run: |
           export GEM_HOME="$RUNNER_TEMP/img07-gems"
           export GEM_PATH="$GEM_HOME"
-          gem install test-kitchen --version 4.2.1 --no-document
-          gem build kitchen-virtualbox.gemspec --output "$RUNNER_TEMP/kitchen-virtualbox.gem"
+          (cd kitchen-core && git rev-parse HEAD && gem build test-kitchen.gemspec --output "$RUNNER_TEMP/test-kitchen.gem")
+          gem install "$RUNNER_TEMP/test-kitchen.gem" --no-document
+          ruby -e 'require "kitchen/box/package"; abort unless Kitchen::Box::Package.instance_method(:publish).parameters.include?([:key, :before_publish])'
+          (cd driver && git rev-parse HEAD && gem build kitchen-virtualbox.gemspec --output "$RUNNER_TEMP/kitchen-virtualbox.gem")
           gem install --local "$RUNNER_TEMP/kitchen-virtualbox.gem" --no-document
 
       - name: Download the checksummed Canonical fixture and Vagrant test key
