@@ -92,19 +92,27 @@ class PackageTest < Minitest::Test
   end
 
   def test_records_the_virtual_machine_architecture_with_shared_packaging
+    skip "Requires Test Kitchen's shared package publisher" unless ENV["TEST_KITCHEN_PATH"] || defined?(Kitchen::Box::Package)
+
+    assert(defined?(Kitchen::Box::Package), "Load the shared package publisher from the selected Test Kitchen")
     [
       ["ARM", nil, "arm64"],
       %w{x86 on amd64},
-      ["x86", "off", nil],
     ].each do |platform, long_mode, architecture|
       mock_export(platform: platform, long_mode: long_mode) { |appliance| write_appliance(appliance) }
       assert_equal(@output, @driver.package(@state))
       metadata = JSON.parse(IO.popen(["/usr/bin/tar", "-xOf", @output, "metadata.json"], &:read))
-      expected = { "provider" => "virtualbox" }
-      expected["architecture"] = architecture if defined?(Kitchen::Box::Package) && architecture
-      assert_equal(expected, metadata)
+      assert_equal({ "provider" => "virtualbox", "architecture" => architecture }, metadata)
       File.delete(@output)
     end
+  end
+
+  def test_uses_legacy_metadata_for_an_unclassified_architecture
+    mock_export(platform: "x86", long_mode: "off") { |appliance| write_appliance(appliance) }
+
+    assert_equal(@output, @driver.package(@state))
+    metadata = JSON.parse(IO.popen(["/usr/bin/tar", "-xOf", @output, "metadata.json"], &:read))
+    assert_equal({ "provider" => "virtualbox" }, metadata)
   end
 
   def test_refuses_source_identity_changes_after_archive_creation
