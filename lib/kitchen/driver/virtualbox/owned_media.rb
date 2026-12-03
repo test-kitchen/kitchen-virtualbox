@@ -99,10 +99,44 @@ module Kitchen
       end
 
       def detach_unowned_media(uuid, info, state)
-        owned_disks = verified_owned_disks(state)
+        owned_disks = verified_owned_disks(state).merge(verified_relocated_disks(uuid, info, state))
         detach_matching_media(uuid, info) do |id, path|
           !%w{none emptydrive}.include?(path) && owned_disks[id] != path
         end
+      end
+
+      def verified_relocated_disks(uuid, info, state)
+        identities = state[:virtualbox_media_identities]
+        return {} if identities.nil? || identities.empty?
+
+        directory = vm_directory(state)
+        inventory = nil
+        # Recheck the attachment on every attempt before allowing unregistervm to delete the disk.
+        storage_slots(info).filter_map do |(controller, port, device), path|
+          id = storage_disk_id(info, controller, port, device)
+          identity = identities[id&.to_sym]
+          next unless identity && identity.first != path
+          next unless inside_directory?(identity.first, directory) && inside_directory?(path, directory)
+          next if File.exist?(identity.first) || File.symlink?(identity.first)
+
+          current = disk_identity(path, single_link: true)
+          next unless current && current.drop(1) == identity.drop(1)
+
+          inventory ||= registered_base_disks
+          next unless inventory[id] == path && private_base_medium?(id, uuid)
+
+          [id, path]
+        end.to_h
+      end
+
+      def private_base_medium?(id, uuid)
+        report = vbox("showmediuminfo", "disk", id)
+        report.match?(/^Type:[ \t]+normal(?: \(base\))?$/) &&
+          !report.match?(/^Child UUIDs?:/) &&
+          report.match?(/^In use by VMs:[^\r\n]+ \(UUID: #{Regexp.escape(uuid)}\)$/) &&
+          report.scan(/\(UUID: ([0-9a-f-]+)\)/i).flatten == [uuid]
+      rescue ActionFailed
+        false
       end
 
       def clean_owned_media(state)
@@ -121,10 +155,12 @@ module Kitchen
         end
       end
 
-      def disk_identity(path)
+      def disk_identity(path, single_link: false)
         return unless File.realpath(path) == path
 
-        stat = File.stat(path)
+        stat = File.lstat(path)
+        return if single_link && stat.nlink != 1
+
         [path, stat.dev, stat.ino] if stat.file?
       rescue Errno::ENOENT, Errno::ENOTDIR
         nil
@@ -187,7 +223,7 @@ module Kitchen
         disks = hard_disks
         info = managed_vm_info(state)
         state[:virtualbox_linked_media] = expected_disks.map do |(controller, port, device), expected_parent|
-          id = info[%Q{"#{controller}-ImageUUID-#{port}-#{device}"}]&.downcase
+          id = storage_disk_id(info, controller, port, device)&.downcase
           path, parent = disks[id]
           unless id && !existing.include?(id) && inside_directory?(path, directory) && parent == expected_parent
             raise ActionFailed, "Cannot verify the linked clone disk for #{controller} port #{port}, device #{device}"
@@ -224,11 +260,15 @@ module Kitchen
 
       def detach_matching_media(uuid, info)
         storage_slots(info).each do |(controller, port, device), path|
-          id = info[%Q{"#{controller}-ImageUUID-#{port}-#{device}"}]
+          id = storage_disk_id(info, controller, port, device)
           next unless yield(id, path)
 
           vbox("storageattach", uuid, "--storagectl", controller, "--port", port, "--device", device, "--medium", "none")
         end
+      end
+
+      def storage_disk_id(info, controller, port, device)
+        info[%Q{"#{controller}-ImageUUID-#{port}-#{device}"}]
       end
 
       def close_linked_clone_media(directory, state)
