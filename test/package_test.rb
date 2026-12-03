@@ -111,6 +111,34 @@ class PackageTest < Minitest::Test
     assert_empty(Dir.glob(File.join(@root, ".virtualbox-package-*")))
   end
 
+  def test_packages_bios_without_the_default_nvram_file
+    nvram = File.join(@vm_dir, "source.nvram")
+    mock_export(firmware: "BIOS", nvram: nvram) { |appliance| write_appliance(appliance) }
+
+    assert_equal(@output, @driver.package(@state))
+    refute_path_exists(nvram)
+  end
+
+  def test_refuses_missing_efi_or_non_default_nvram
+    [
+      ["EFI", File.join(@vm_dir, "source.nvram")],
+      ["BIOS", File.join(@root, "external.nvram")],
+    ].each do |firmware, nvram|
+      mock_export(firmware: firmware, nvram: nvram)
+      assert_refused(@state, /Package requires VM-owned disks/)
+      refute_path_exists(@output)
+    end
+  end
+
+  def test_refuses_a_dangling_symlink_at_the_default_bios_nvram_path
+    nvram = File.join(@vm_dir, "source.nvram")
+    File.symlink(File.join(@root, "missing.nvram"), nvram)
+    mock_export(firmware: "BIOS", nvram: nvram)
+
+    assert_refused(@state, /Package requires VM-owned disks/)
+    refute_path_exists(@output)
+  end
+
   def test_refuses_host_bound_settings_in_the_export
     hardware = nil
     mock_export { |appliance| write_appliance(appliance, hardware: hardware) }
@@ -138,7 +166,43 @@ class PackageTest < Minitest::Test
     assert_equal(@output, @driver.package(@state))
   end
 
+  def test_removes_source_nat_forwards_and_remote_display_credential_paths
+    hardware = <<~XML
+      <Network>
+        <Adapter slot="0" enabled="true">
+          <NAT localhost-reachable="true">
+            <Forwarding name="kitchen-ssh" proto="1" hostip="127.0.0.1" hostport="2222" guestport="22"/>
+            <Forwarding name="kitchen-forward" proto="1" hostport="8080" guestport="80"/>
+          </NAT>
+        </Adapter>
+        <Adapter slot="1">
+          <DisabledModes><NAT><Forwarding name="inactive" proto="0" hostport="5353" guestport="53"/></NAT></DisabledModes>
+        </Adapter>
+      </Network>
+      <RemoteDisplay enabled="true">
+        <VRDEProperties>
+          <Property name="Security/Method" value="TLS"/>
+          <Property name="Security/ServerCertificate" value="/tmp/server.pem"/>
+          <Property name="Security/ServerPrivateKey" value="/tmp/server-key.pem"/>
+          <Property name="Security/CACertificate" value="C:\\certs\\ca.pem"/>
+        </VRDEProperties>
+      </RemoteDisplay>
+    XML
+    mock_export(before_import: lambda { |appliance| assert_portable_export(File.read(appliance)) }) do |appliance|
+      write_appliance(appliance, hardware: hardware)
+    end
+
+    assert_equal(@output, @driver.package(@state))
+    assert_portable_export(IO.popen(["/usr/bin/tar", "-xOf", @output, "box.ovf"], &:read))
+  end
+
   private
+
+  def assert_portable_export(xml)
+    refute_match(%r{Forwarding|Security/(?:ServerCertificate|ServerPrivateKey|CACertificate)}, xml)
+    assert_includes(xml, "localhost-reachable=")
+    assert_includes(xml, "Security/Method")
+  end
 
   def write_appliance(appliance, hardware: "")
     File.write(File.join(File.dirname(appliance), "disk.vmdk"), "exported disk")
@@ -152,9 +216,11 @@ class PackageTest < Minitest::Test
     XML
   end
 
-  def mock_export(disk_name: "source.vdi", extra_medium_info: "", &export)
+  def mock_export(disk_name: "source.vdi", extra_medium_info: "", before_import: nil, firmware: nil, nvram: nil, &export)
     disk = File.join(@vm_dir, disk_name)
+    config = File.join(@vm_dir, "source.vbox")
     File.write(disk, "source disk")
+    File.write(config, "source VM configuration")
     @driver.define_singleton_method(:vbox) do |*args|
       case args.first
       when "list"
@@ -163,6 +229,9 @@ class PackageTest < Minitest::Test
         <<~INFO
           name="source"
           VMState="poweroff"
+          CfgFile="#{config}"
+          firmware="#{firmware}"
+          NvramFile="#{nvram}"
           storagecontrollername0="SATA"
           "SATA-0-0"="#{disk}"
           "SATA-ImageUUID-0-0"="#{PackageTest::TOKEN}"
@@ -178,6 +247,8 @@ class PackageTest < Minitest::Test
         export.call(args.fetch(3))
       when "import"
         raise "Expected a dry run" unless args.last == "--dry-run"
+
+        before_import&.call(args.fetch(1))
       else
         raise "Unexpected VBoxManage command: #{args.inspect}"
       end
