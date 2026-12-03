@@ -4,6 +4,12 @@
 require "json" unless defined?(JSON)
 require "rexml/document" unless defined?(REXML::Document)
 
+begin
+  require "kitchen/box/package"
+rescue LoadError => e
+  raise unless e.path == "kitchen/box/package"
+end
+
 module Kitchen
   module Driver
     module VirtualboxPackage
@@ -21,19 +27,16 @@ module Kitchen
           raise ActionFailed, "Create the Kitchen instance before packaging it"
         end
 
-        components = package_components(uuid, state)
-        Dir.mktmpdir(".virtualbox-package-", File.dirname(output)) do |stage|
-          appliance = File.join(stage, "box.ovf")
-          vbox("export", uuid, "--output", appliance, "--ovf20")
-          files = prepare_appliance(appliance, components)
-          vbox("import", appliance, "--dry-run")
-
-          File.write(File.join(stage, "metadata.json"), JSON.generate(provider: "virtualbox"))
-          archive = File.join(stage, "package.box")
-          command("/usr/bin/tar", "-cf", archive, "-C", stage, "metadata.json", "box.ovf", *files)
-          File.chmod(0o600, archive)
-          verify_package_source(uuid, state)
-          File.link(archive, output)
+        details = stopped_package_vm(uuid, state)
+        components = package_components(uuid, state, details)
+        architecture = package_architecture(details)
+        if defined?(Box::Package) && architecture
+          Box::Package.new(output, provider: "virtualbox", architecture: architecture)
+            .publish(runner: method(:command), before_publish: -> { verify_package_source(uuid, state) }) do |stage|
+              export_package_payload(uuid, stage, components)
+            end
+        else
+          publish_legacy_package(output, uuid, state, components)
         end
         info("Packaged #{instance.name} to #{output}")
         output
@@ -44,6 +47,35 @@ module Kitchen
       end
 
       private
+
+      def package_architecture(details)
+        case details["platformArchitecture"]
+        when "ARM"
+          "arm64"
+        when "x86"
+          "amd64" if details["longmode"] == "on"
+        end
+      end
+
+      def publish_legacy_package(output, uuid, state, components)
+        Dir.mktmpdir(".virtualbox-package-", File.dirname(output)) do |stage|
+          files = export_package_payload(uuid, stage, components)
+          File.write(File.join(stage, "metadata.json"), JSON.generate(provider: "virtualbox"))
+          archive = File.join(stage, "package.box")
+          command("/usr/bin/tar", "-cf", archive, "-C", stage, "metadata.json", *files)
+          File.chmod(0o600, archive)
+          verify_package_source(uuid, state)
+          File.link(archive, output)
+        end
+      end
+
+      def export_package_payload(uuid, stage, components)
+        appliance = File.join(stage, "box.ovf")
+        vbox("export", uuid, "--output", appliance, "--ovf20")
+        files = prepare_appliance(appliance, components)
+        vbox("import", appliance, "--dry-run")
+        ["box.ovf", *files]
+      end
 
       def refuse_injected_key(state)
         history = key_history_path(state)
@@ -76,11 +108,10 @@ module Kitchen
         end
 
         refuse_injected_key(current)
-        package_components(uuid, current)
+        package_components(uuid, current, stopped_package_vm(uuid, current))
       end
 
-      def package_components(uuid, state)
-        details = stopped_package_vm(uuid, state)
+      def package_components(uuid, state, details)
         directory = File.realpath(vm_directory(state))
         controllers = details.filter_map { |key, value| value if key.match?(/\Astoragecontrollername\d+\z/) }
         disks = controllers.flat_map do |controller|
