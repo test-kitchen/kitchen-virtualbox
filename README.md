@@ -4,6 +4,10 @@ Run Test Kitchen against disposable Linux and Windows VirtualBox guests. This
 driver uses VirtualBox 7.2's `VBoxManage`, Test Kitchen's box library and
 Kitchen's SSH or WinRM transport.
 
+Install VirtualBox 7.2 on the host. In your Kitchen project's `Gemfile`, add
+`gem "kitchen-virtualbox"` and run `bundle install`. Set `driver.name` to
+`virtualbox` in `kitchen.yml`.
+
 ```yaml
 driver:
   name: virtualbox
@@ -88,6 +92,28 @@ catalog support. During development, set `TEST_KITCHEN_PATH` to a checkout
 with that support. Use `kitchen box doctor --checksum` to download and verify
 remote entries. Filter by name, version, provider and architecture to check
 a specific archive.
+
+## Download a remote box
+
+With a Test Kitchen version that supports direct box URLs, set
+`driver.box_url` on the platform that uses the archive. Kitchen downloads
+the VirtualBox `.box` before importing it. Add `driver.box_sha256` if you
+have an expected checksum.
+
+```yaml
+driver:
+  name: virtualbox
+
+platforms:
+  - name: ubuntu-24.04
+    driver:
+      box_url: https://boxes.example.org/ubuntu-24.04-virtualbox-arm64.box
+```
+
+A shared `driver.box_url_template` can build URLs from per-platform
+settings such as `box_version`. Use a platform's `box_url` to override
+the template. See the [Test Kitchen box documentation](https://kitchen.ci/docs/commands/box/)
+for the template variables and shared server settings.
 
 ## Windows over WinRM
 
@@ -223,7 +249,7 @@ saved runtime state, select a powered-off snapshot or create one in VirtualBox
 before retrying. Use the snapshot UUID if names are duplicated.
 
 Linked clones require `source_vm`. To use a box archive or catalog entry,
-remove `source_snapshot` and `source_vm` and configure `box`.
+remove `source_snapshot` and `source_vm` and configure the box source.
 Omit `source_snapshot` to make a full clone of the registered VM.
 
 The clone writes to its own differencing disks and depends on the source
@@ -291,6 +317,9 @@ folders.
 
 Packaging also requires portable virtual hardware. Remove host-connected serial
 ports, host or external TPM settings, and custom firmware logos before export.
+The exported box omits source NAT forwarding rules and remote-display
+certificate and key paths. Prepare the guest to regenerate its SSH host keys
+on first boot before distributing the box.
 
 ## Shared folders
 

@@ -32,7 +32,8 @@ jobs:
       fail-fast: false
       matrix:
         guest: [windows-server-2022-amd64]
-    runs-on: ubuntu-26.04
+    # The Oracle package below targets Ubuntu 24.04 (Noble).
+    runs-on: ubuntu-24.04
     concurrency:
       group: live-winrm-virtualbox-server-2022
     env:

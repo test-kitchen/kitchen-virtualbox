@@ -4,6 +4,12 @@
 require "json" unless defined?(JSON)
 require "rexml/document" unless defined?(REXML::Document)
 
+begin
+  require "kitchen/box/package"
+rescue LoadError => e
+  raise unless e.path == "kitchen/box/package"
+end
+
 module Kitchen
   module Driver
     module VirtualboxPackage
@@ -21,19 +27,16 @@ module Kitchen
           raise ActionFailed, "Create the Kitchen instance before packaging it"
         end
 
-        components = package_components(uuid, state)
-        Dir.mktmpdir(".virtualbox-package-", File.dirname(output)) do |stage|
-          appliance = File.join(stage, "box.ovf")
-          vbox("export", uuid, "--output", appliance, "--ovf20")
-          files = validate_appliance(appliance, components)
-          vbox("import", appliance, "--dry-run")
-
-          File.write(File.join(stage, "metadata.json"), JSON.generate(provider: "virtualbox"))
-          archive = File.join(stage, "package.box")
-          command("/usr/bin/tar", "-cf", archive, "-C", stage, "metadata.json", "box.ovf", *files)
-          File.chmod(0o600, archive)
-          verify_package_source(uuid, state)
-          File.link(archive, output)
+        details = stopped_package_vm(uuid, state)
+        components = package_components(uuid, state, details)
+        architecture = package_architecture(details)
+        if defined?(Box::Package) && architecture
+          Box::Package.new(output, provider: "virtualbox", architecture: architecture)
+            .publish(runner: method(:command), before_publish: -> { verify_package_source(uuid, state) }) do |stage|
+              export_package_payload(uuid, stage, components)
+            end
+        else
+          publish_legacy_package(output, uuid, state, components)
         end
         info("Packaged #{instance.name} to #{output}")
         output
@@ -44,6 +47,35 @@ module Kitchen
       end
 
       private
+
+      def package_architecture(details)
+        case details["platformArchitecture"]
+        when "ARM"
+          "arm64"
+        when "x86"
+          "amd64" if details["longmode"] == "on"
+        end
+      end
+
+      def publish_legacy_package(output, uuid, state, components)
+        Dir.mktmpdir(".virtualbox-package-", File.dirname(output)) do |stage|
+          files = export_package_payload(uuid, stage, components)
+          File.write(File.join(stage, "metadata.json"), JSON.generate(provider: "virtualbox"))
+          archive = File.join(stage, "package.box")
+          command("/usr/bin/tar", "-cf", archive, "-C", stage, "metadata.json", *files)
+          File.chmod(0o600, archive)
+          verify_package_source(uuid, state)
+          File.link(archive, output)
+        end
+      end
+
+      def export_package_payload(uuid, stage, components)
+        appliance = File.join(stage, "box.ovf")
+        vbox("export", uuid, "--output", appliance, "--ovf20")
+        files = prepare_appliance(appliance, components)
+        vbox("import", appliance, "--dry-run")
+        ["box.ovf", *files]
+      end
 
       def refuse_injected_key(state)
         history = key_history_path(state)
@@ -76,19 +108,24 @@ module Kitchen
         end
 
         refuse_injected_key(current)
-        package_components(uuid, current)
+        package_components(uuid, current, stopped_package_vm(uuid, current))
       end
 
-      def package_components(uuid, state)
-        details = stopped_package_vm(uuid, state)
+      def package_components(uuid, state, details)
         directory = File.realpath(vm_directory(state))
         controllers = details.filter_map { |key, value| value if key.match?(/\Astoragecontrollername\d+\z/) }
         disks = controllers.flat_map do |controller|
           slot = /\A"#{Regexp.escape(controller)}-\d+-\d+"\z/
           details.filter_map { |key, value| value if slot.match?(key) && !%w{none emptydrive}.include?(value) }
         end
+        config_file = details["CfgFile"]
         nvram = details["NvramFile"]
-        media = disks + [details["CfgFile"], nvram].compact.reject(&:empty?)
+        # VirtualBox reports the default NVRAM path even for BIOS VMs without one.
+        if config_file && details["firmware"] == "BIOS" && nvram == "#{config_file.delete_suffix(".vbox")}.nvram" &&
+            !File.exist?(nvram) && !File.symlink?(nvram)
+          nvram = nil
+        end
+        media = disks + [config_file, nvram].compact.reject(&:empty?)
         if disks.empty? || media.any? { |path| !File.file?(path) || !File.realpath(path).start_with?("#{directory}/") }
           raise ActionFailed, "Package requires VM-owned disks and no mounted optical media"
         end
@@ -115,7 +152,7 @@ module Kitchen
           medium.scan(/\(UUID: ([0-9a-f-]+)\)/i).flatten == [uuid]
       end
 
-      def validate_appliance(appliance, components)
+      def prepare_appliance(appliance, components)
         unless File.file?(appliance) && !File.symlink?(appliance)
           raise ActionFailed, "VirtualBox export did not produce a regular box.ovf"
         end
@@ -127,27 +164,37 @@ module Kitchen
           references.all? { |file| valid_export_file?(appliance, file) }
         raise ActionFailed, "VirtualBox export is missing disk or firmware data" unless valid
 
-        refuse_host_bound_appliance_settings(document)
+        machines = REXML::XPath.match(document, "//vbox:Machine", "vbox" => "http://www.virtualbox.org/ovf/machine")
+        machines.each do |machine|
+          refuse_host_bound_appliance_settings(machine)
+          remove_host_network_settings(machine)
+        end
+        File.open(appliance, "w") { |file| document.write(file) }
         files
       end
 
-      def refuse_host_bound_appliance_settings(document)
-        machines = REXML::XPath.match(document, "//vbox:Machine", "vbox" => "http://www.virtualbox.org/ovf/machine")
-        machines.each do |machine|
-          ports = machine.elements.to_a("Hardware/UART/Port")
-          if ports.any? { |port| !port.attributes["path"].to_s.empty? || %w{RawFile HostPipe HostDevice TCP}.include?(port.attributes["hostMode"]) }
-            raise ActionFailed, "Remove VirtualBox host-connected serial port settings before packaging the VM"
-          end
+      def refuse_host_bound_appliance_settings(machine)
+        ports = machine.elements.to_a("Hardware/UART/Port")
+        if ports.any? { |port| !port.attributes["path"].to_s.empty? || %w{RawFile HostPipe HostDevice TCP}.include?(port.attributes["hostMode"]) }
+          raise ActionFailed, "Remove VirtualBox host-connected serial port settings before packaging the VM"
+        end
 
-          tpm = machine.elements["Hardware/TrustedPlatformModule"]
-          if tpm && (%w{Host Swtpm}.include?(tpm.attributes["type"]) || !tpm.attributes["location"].to_s.empty?)
-            raise ActionFailed, "Remove VirtualBox host TPM or external TPM settings before packaging the VM"
-          end
+        tpm = machine.elements["Hardware/TrustedPlatformModule"]
+        if tpm && (%w{Host Swtpm}.include?(tpm.attributes["type"]) || !tpm.attributes["location"].to_s.empty?)
+          raise ActionFailed, "Remove VirtualBox host TPM or external TPM settings before packaging the VM"
+        end
 
-          logos = machine.elements.to_a("Hardware/Firmware/Logo | Hardware/BIOS/Logo")
-          if logos.any? { |logo| !logo.attributes["imagePath"].to_s.empty? }
-            raise ActionFailed, "Remove the VirtualBox custom firmware logo before packaging the VM"
-          end
+        logos = machine.elements.to_a("Hardware/Firmware/Logo | Hardware/BIOS/Logo")
+        if logos.any? { |logo| !logo.attributes["imagePath"].to_s.empty? }
+          raise ActionFailed, "Remove the VirtualBox custom firmware logo before packaging the VM"
+        end
+      end
+
+      def remove_host_network_settings(machine)
+        machine.elements.each("Hardware/Network/Adapter//NAT/Forwarding", &:remove)
+        credential_properties = %w{Security/ServerCertificate Security/ServerPrivateKey Security/CACertificate}
+        machine.elements.each("Hardware/RemoteDisplay/VRDEProperties/Property") do |property|
+          property.remove if credential_properties.include?(property.attributes["name"])
         end
       end
 

@@ -23,6 +23,7 @@ else
     media[SecureRandom.uuid] = boot
     vm = { "name" => argument("--vmname"), "state" => "poweroff", "uuid" => SecureRandom.uuid,
            "disks" => { "Storage-0-0" => boot, "Storage-1-0" => File.expand_path("external.vdi") } }
+    File.open("imports.log", "a") { |log| log.puts(vm.fetch("uuid")) }
   when "snapshot"
     if vm.key?("snapshot_disks")
       puts 'SnapshotName="snapshot with foreign disk"'
@@ -39,6 +40,14 @@ else
       puts %{"#{slot.sub(/-\d+-\d+$/, '-ImageUUID\&')}"="#{media.key(path)}"} if media.value?(path)
     end
     puts %{Forwarding(0)="#{vm.fetch("forwarding")}"} if vm.key?("forwarding")
+  when "showmediuminfo"
+    id = ARGV.fetch(2)
+    abort "unexpected disk" unless vm.fetch("disks").value?(media.fetch(id))
+
+    puts "Type: normal (base)"
+    puts "In use by VMs: #{vm.fetch("name")} (UUID: #{vm.fetch("uuid")})"
+    foreign = vm.fetch("foreign_attachments", {})[id]
+    puts "               Foreign (UUID: #{foreign})" if foreign
   when "storagectl"
     vm["ports"] = Integer(argument("--portcount"))
   when "createmedium"
@@ -67,6 +76,10 @@ else
   when "controlvm"
     vm["state"] = "poweroff"
   when "unregistervm"
+    if File.exist?("fail-unregister-once")
+      File.delete("fail-unregister-once")
+      abort "simulated unregister failure"
+    end
     (vm.fetch("disks").values + vm.fetch("snapshot_disks", [])).uniq.each do |disk_path|
       File.delete(disk_path)
       media.delete(media.key(disk_path))
