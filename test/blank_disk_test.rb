@@ -3,9 +3,13 @@
 
 require "fileutils"
 require "json"
+require "kitchen"
+require "kitchen/driver/base"
 require "minitest/autorun"
 require "open3"
 require "rbconfig"
+require "shellwords"
+require "timeout"
 require "tmpdir"
 require "yaml"
 
@@ -211,7 +215,89 @@ class BlankDiskTest < Minitest::Test
     refute File.exist?(@registry)
   end
 
+  def test_two_kitchen_creates_serialize_before_reading_saved_state
+    hook_available = Kitchen::Driver::Base.public_method_defined?(:with_instance_lifecycle)
+    skip "Requires Test Kitchen's pre-state-read lifecycle hook" unless ENV["TEST_KITCHEN_PATH"] || hook_available
+
+    assert hook_available, "Load the lifecycle hook from the selected Test Kitchen"
+    first_entered = File.join(@root, "first-entered")
+    second_entered = File.join(@root, "second-entered")
+    state_reads = File.join(@root, "transition-state-reads")
+    release = File.join(@root, "release-create")
+    hold = "touch #{Shellwords.escape(first_entered)}; until test -f #{Shellwords.escape(release)}; do sleep 0.05; done"
+    configure(lifecycle: { "pre_create" => [{ "local" => hold }] })
+    probe = File.join(@root, "probe.rb")
+    File.write(probe, <<~RUBY)
+      require "kitchen/driver/virtualbox"
+      Kitchen::Driver::Virtualbox.prepend(Module.new do
+        def with_instance_lifecycle(&transition)
+          File.write(#{second_entered.inspect}, "")
+          super do
+            Thread.current[:virtualbox_test_lifecycle_locked] = true
+            transition.call
+          ensure
+            Thread.current[:virtualbox_test_lifecycle_locked] = nil
+          end
+        end
+      end)
+      Kitchen::StateFile.prepend(Module.new do
+        def read
+          if caller_locations(1, 1).first.base_label == "transition_to"
+            File.open(#{state_reads.inspect}, "a") { |log| log.puts(!!Thread.current[:virtualbox_test_lifecycle_locked]) }
+          end
+          super
+        end
+      end)
+    RUBY
+
+    first = start_kitchen_create
+    wait_for_file(first_entered, first)
+    second = start_kitchen_create("-r", probe)
+    wait_for_file(second_entered, second)
+    FileUtils.touch(release)
+    [first, second].each do |output, child|
+      assert child.join(30), "Kitchen create did not finish"
+      assert child.value.success?, output.read
+    end
+
+    state_file = File.join(@root, ".kitchen", "default-virtualbox.yml")
+    uuid = registry.fetch("uuid")
+    assert_equal ["true"], File.readlines(state_reads, chomp: true), "Second create must read transition state under the lock"
+    assert_equal [uuid], File.readlines(File.join(@root, "imports.log"), chomp: true)
+    assert_equal [state_file], Dir.glob(File.join(@root, ".kitchen", "*.yml"))
+    assert_equal uuid, YAML.safe_load_file(state_file).fetch("virtualbox_uuid")
+    assert_kitchen "destroy"
+    refute File.exist?(@registry)
+    refute File.exist?(state_file)
+    assert_empty JSON.parse(File.read(File.join(@root, "media.json")))
+  ensure
+    FileUtils.touch(release) if release
+    [first, second].compact.each do |output, child|
+      Process.kill("KILL", child.pid) if child.alive?
+      child.join
+      output.close
+    end
+  end
+
   private
+
+  def start_kitchen_create(*options)
+    input, output, child = Open3.popen2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), *options,
+      kitchen_executable, "create", "default-virtualbox", chdir: @root)
+    input.close
+    [output, child]
+  end
+
+  def wait_for_file(path, process)
+    output, child = process
+    Timeout.timeout(15, Timeout::Error, "Kitchen did not reach #{File.basename(path)}") do
+      until File.exist?(path)
+        flunk output.read unless child.alive?
+
+        sleep 0.05
+      end
+    end
+  end
 
   def relocate_disk(path, vm, media)
     directory = File.join(File.dirname(path), "renamed")
@@ -223,7 +309,7 @@ class BlankDiskTest < Minitest::Test
     destination
   end
 
-  def configure(size = nil)
+  def configure(size = nil, lifecycle: nil)
     config = {
       "driver" => { "name" => "virtualbox", "box" => "local.box", "vboxmanage" => @vboxmanage, "insert_key" => false },
       "transport" => { "name" => "dummy" },
@@ -232,6 +318,7 @@ class BlankDiskTest < Minitest::Test
       "suites" => [{ "name" => "default" }],
     }
     config["driver"]["disk_size_mib"] = size unless size.nil?
+    config["lifecycle"] = lifecycle if lifecycle
     File.write(File.join(@root, "kitchen.yml"), YAML.dump(config))
   end
 
@@ -241,10 +328,18 @@ class BlankDiskTest < Minitest::Test
 
   def kitchen(action)
     output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__),
-      Gem.bin_path("test-kitchen", "kitchen"), action, "default-virtualbox", chdir: @root)
+      kitchen_executable, action, "default-virtualbox", chdir: @root)
     log = File.join(@root, ".kitchen", "logs", "default-virtualbox.log")
     output += File.read(log) if !status.success? && File.file?(log)
     [output, status]
+  end
+
+  def kitchen_executable
+    if ENV["TEST_KITCHEN_PATH"]
+      File.expand_path("bin/kitchen", ENV.fetch("TEST_KITCHEN_PATH"))
+    else
+      Gem.bin_path("test-kitchen", "kitchen")
+    end
   end
 
   def assert_kitchen(action)
