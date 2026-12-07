@@ -1,0 +1,77 @@
+---
+name: CI
+
+"on":
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint-unit:
+    uses: test-kitchen/.github/.github/workflows/lint-unit.yml@093e3ba04c898e6d8f769cb721ea08dda5f1612c
+    with:
+      ruby_versions: '["4.0"]'
+      bundle_without: development:smoke
+
+  smoke-config:
+    runs-on: ubuntu-latest
+    env:
+      BUNDLE_WITHOUT: development:cookstyle
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "4.0"
+          bundler-cache: true
+      - name: Check the Apache smoke suites
+        run: bundle exec ruby examples/apache2/check.rb virtualbox ubuntu-2404-virtualbox 'sudo '
+
+  lifecycle-lock:
+    runs-on: ubuntu-latest
+    env:
+      BUNDLE_WITHOUT: development:smoke:cookstyle
+      TEST_KITCHEN_PATH: ${{ github.workspace }}/kitchen-core
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: test-kitchen/test-kitchen
+          ref: 7bac138afeedd29596740e188b1b6de8a4a9a153
+          path: kitchen-core
+          persist-credentials: false
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "4.0"
+          bundler-cache: true
+      - run: >-
+          bundle exec ruby -Ilib test/blank_disk_test.rb
+          --name test_two_kitchen_creates_serialize_before_reading_saved_state
+
+  shared-package:
+    runs-on: ubuntu-latest
+    env:
+      BUNDLE_WITHOUT: development:smoke:cookstyle
+      TEST_KITCHEN_PATH: ${{ github.workspace }}/kitchen-core
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: test-kitchen/test-kitchen
+          ref: 7bac138afeedd29596740e188b1b6de8a4a9a153
+          path: kitchen-core
+          persist-credentials: false
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "4.0"
+          bundler-cache: true
+      - run: bundle exec ruby -Ilib test/package_test.rb
+
+  final:
+    if: ${{ always() }}
+    needs: [lint-unit, smoke-config, lifecycle-lock, shared-package]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: test-kitchen/.github/.github/actions/require-ci@7a19782267ed87210a2d74995c4da64ddd517204
+        with:
+          jobs: ${{ toJSON(needs) }}
