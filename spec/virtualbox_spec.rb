@@ -55,11 +55,43 @@ describe Kitchen::Driver::Virtualbox do
     _(problems.last).must_match(/missing\.box/)
   end
 
-  it "accepts a readable local box and an available provider" do
+  it "rejects a remote box URL when a registered clone source is configured" do
+    driver = Kitchen::Driver::Virtualbox.new(
+      kitchen_root: Dir.pwd,
+      source_vm: "Existing template",
+      box_url: "https://example.invalid/guest.box"
+    )
+    driver.stub(:command, ->(*) { flunk "unexpected provider call" }) do
+      error = assert_raises(Kitchen::ActionFailed) { driver.create({}) }
+      _(error.message).must_match(/driver.source_vm.*driver.box_url/)
+    end
+  end
+
+  it "checks a configured remote box without importing it" do
+    skip "requires Test Kitchen with direct box URL support" unless driver.respond_to?(:validate_remote_box_source, true)
+
+    driver = Kitchen::Driver::Virtualbox.new(kitchen_root: Dir.pwd, box_url: "https://example.invalid/guest.box")
+    command = ->(*arguments) do
+      _(arguments).must_equal %w{VBoxManage list vms}
+      ""
+    end
+    instance = Struct.new(:platform).new(Kitchen::Platform.new(name: "ubuntu-24.04"))
+    driver.stub(:instance, instance) do
+      driver.stub(:command, command) do
+        _(driver.doctor({})).must_equal false
+      end
+    end
+  end
+
+  it "accepts a readable local box even with an inherited URL template" do
     Dir.mktmpdir do |root|
       path = File.join(root, "local.box")
       File.write(path, "")
-      driver = Kitchen::Driver::Virtualbox.new(kitchen_root: root, box: "local.box")
+      driver = Kitchen::Driver::Virtualbox.new(
+        kitchen_root: root,
+        box: "local.box",
+        box_url_template: "https://example.invalid/%{platform}.box"
+      )
 
       driver.stub(:command, "") do
         _(driver.doctor({})).must_equal false
