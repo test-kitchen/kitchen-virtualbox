@@ -3,6 +3,7 @@
 
 require "json" unless defined?(JSON)
 require "rexml/document" unless defined?(REXML::Document)
+require_relative "export_clone"
 
 begin
   require "kitchen/box/package"
@@ -13,12 +14,20 @@ end
 module Kitchen
   module Driver
     module VirtualboxPackage
+      include VirtualboxExportClone
+
       def package(state)
+        with_instance_lifecycle { package_stopped_vm(state) }
+      end
+
+      private
+
+      def package_stopped_vm(state)
         unless state[:virtualbox_token] && state[:virtualbox_uuid] && state[:virtualbox_name]
           raise ActionFailed, "Create the Kitchen instance before packaging it"
         end
 
-        refuse_injected_key(state)
+        key_history = export_key_history(state)
         output = File.join(config[:kitchen_root], "#{instance.name}.box")
         raise ActionFailed, "Package already exists: #{output}" if File.exist?(output) || File.symlink?(output)
 
@@ -28,16 +37,19 @@ module Kitchen
         end
 
         details = stopped_package_vm(uuid, state)
-        components = package_components(uuid, state, details)
+        directory = vm_directory(state)
+        require_no_export_clone(directory)
+        components = verify_package_source(uuid, state, key_history)
         architecture = package_architecture(details)
+        verify = -> { verify_package_source(uuid, state, key_history) }
+        payload = ->(stage) { package_payload(uuid, directory, components, key_history, stage) }
         if defined?(Box::Package) && architecture
           Box::Package.new(output, provider: "virtualbox", architecture: architecture)
-            .publish(runner: method(:command), before_publish: -> { verify_package_source(uuid, state) }) do |stage|
-              export_package_payload(uuid, stage, components)
-            end
+            .publish(runner: method(:command), before_publish: verify, &payload)
         else
-          publish_legacy_package(output, uuid, state, components)
+          publish_legacy_package(output, verify, &payload)
         end
+        info("Operator-installed SSH keys are preserved in this box.")
         info("Packaged #{instance.name} to #{output}")
         output
       rescue Errno::EEXIST
@@ -45,8 +57,6 @@ module Kitchen
       rescue SystemCallError, REXML::ParseException => e
         raise ActionFailed, "Could not package the VirtualBox VM: #{e.message}"
       end
-
-      private
 
       def package_architecture(details)
         case details["platformArchitecture"]
@@ -57,15 +67,25 @@ module Kitchen
         end
       end
 
-      def publish_legacy_package(output, uuid, state, components)
+      def publish_legacy_package(output, verify)
         Dir.mktmpdir(".virtualbox-package-", File.dirname(output)) do |stage|
-          files = export_package_payload(uuid, stage, components)
+          files = yield stage
           File.write(File.join(stage, "metadata.json"), JSON.generate(provider: "virtualbox"))
           archive = File.join(stage, "package.box")
           command("/usr/bin/tar", "-cf", archive, "-C", stage, "metadata.json", *files)
           File.chmod(0o600, archive)
-          verify_package_source(uuid, state)
+          verify.call
           File.link(archive, output)
+        end
+      end
+
+      def package_payload(uuid, directory, components, key_history, stage)
+        return export_package_payload(uuid, stage, components) if key_history.empty?
+
+        with_export_clone(uuid, directory, components) do |clone, details|
+          info("Removing the Kitchen-generated SSH key from the export copy.")
+          scrub_export_clone(clone, details, key_history)
+          export_package_payload(clone, stage, components)
         end
       end
 
@@ -77,20 +97,6 @@ module Kitchen
         ["box.ovf", *files]
       end
 
-      def refuse_injected_key(state)
-        history = key_history_path(state)
-        if state[:virtualbox_generated_key] || state[:virtualbox_key_injected] || key_file_present?(state) ||
-            File.symlink?(history) || !File.file?(history) || File.read(history, 37) != state[:virtualbox_uuid]
-          raise ActionFailed, "Cannot safely remove the Kitchen-injected SSH key from a stopped VM. " \
-            "Import a fresh instance with driver.box and driver.insert_key disabled, and supply your own SSH credentials."
-        end
-      end
-
-      def key_file_present?(state)
-        key = File.join(vm_directory(state), "ssh_key")
-        File.exist?(key) || File.symlink?(key)
-      end
-
       def stopped_package_vm(uuid, state)
         details = vm_info(uuid)
         unless details["name"] == state[:virtualbox_name] && details["VMState"] == "poweroff"
@@ -100,19 +106,22 @@ module Kitchen
         details
       end
 
-      def verify_package_source(uuid, state)
-        current = StateFile.new(config[:kitchen_root], instance.name).read
+      def verify_package_source(uuid, state, key_history)
+        current = state_file.read
         unless current.values_at(:virtualbox_token, :virtualbox_uuid, :virtualbox_name) ==
             state.values_at(:virtualbox_token, :virtualbox_uuid, :virtualbox_name)
           raise ActionFailed, "VirtualBox instance changed while packaging it"
         end
 
-        refuse_injected_key(current)
-        package_components(uuid, current, stopped_package_vm(uuid, current))
+        unless export_key_history(current) == key_history
+          raise ActionFailed, "VirtualBox SSH key history changed while packaging the instance"
+        end
+
+        package_components(uuid, vm_directory(current), stopped_package_vm(uuid, current))
       end
 
-      def package_components(uuid, state, details)
-        directory = File.realpath(vm_directory(state))
+      def package_components(uuid, directory, details)
+        directory = File.realpath(directory)
         controllers = details.filter_map { |key, value| value if key.match?(/\Astoragecontrollername\d+\z/) }
         disks = controllers.flat_map do |controller|
           slot = /\A"#{Regexp.escape(controller)}-\d+-\d+"\z/

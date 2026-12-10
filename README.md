@@ -266,19 +266,32 @@ unsupported.
 
 ## Packaging an instance
 
-Create a fresh instance with `driver.insert_key: false` and supply your own
-SSH credentials. Shut down the guest completely, then run
-`kitchen package INSTANCE` to create `INSTANCE.box` in the Kitchen root.
-The source VM stays registered and an existing output file is preserved.
-Set `driver.box` to the new archive to create another instance.
+Shut down the guest completely, then run `kitchen snapshot export INSTANCE`
+to create `INSTANCE.box` in the Kitchen root. With Test Kitchen 4.2, use
+`kitchen package INSTANCE`. The source VM stays powered off and
+registered with its original disks and SSH access. Packaging preserves any
+existing output file. Set `driver.box` to the new archive to create another
+instance.
 
-Packaging requires a fresh import with a recorded history of no Kitchen SSH
-key injection. Instances created by older driver versions must be recreated.
-The archive includes guest disk contents, including any credentials or data
-that you placed in the guest or inherited from the input box. The driver
-imports new VM disks as VDI. Packaging requires standalone VDI disks attached
-only to the source VM and a VM without connected optical media or shared
-folders.
+When Kitchen generated an SSH key during bootstrap, packaging boots an
+independent copy with networking and host sharing disabled. It removes the
+recorded public key from each affected account's `~/.ssh/authorized_keys`,
+verifies the key is absent, shuts the copy down cleanly and restores the
+copy's hardware settings for export. The boot requires working VirtualBox
+Guest Additions and access to the recorded guest accounts with their bootstrap
+password. An unavailable account, changed home or unverifiable key file
+prevents packaging. If cleanup fails, the error identifies the copy so you can
+inspect and remove it in VirtualBox before retrying.
+
+Instances with a recorded history of no Kitchen key injection export while
+powered off. Use `driver.insert_key: false` with your own SSH credentials to
+create such an instance. Recreate older instances with ambiguous key history
+before packaging.
+
+The archive includes the guest's contents, including operator-installed SSH
+keys and any credentials or data you placed in the guest or inherited from the
+input box. Packaging requires standalone VDI disks attached only to the source
+VM and a VM without connected optical media or shared folders.
 
 Packaging also requires portable virtual hardware. Remove host-connected serial
 ports, host or external TPM settings, and custom firmware logos before export.

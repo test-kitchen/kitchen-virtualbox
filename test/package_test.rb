@@ -2,18 +2,23 @@
 # SPDX-License-Identifier: Apache-2.0
 
 require "minitest/autorun"
+require "etc"
+require "open3"
 require "kitchen/driver/virtualbox"
 
 class PackageTest < Minitest::Test
   TOKEN = "61c7f507-dfd3-4576-a70a-864ac23de492".freeze
-  Instance = Struct.new(:name, :logger, :transport)
+  CLONE_DISK = "53921a72-6fe4-44ae-90cc-69e302938ddb".freeze
+  ED25519 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPUYYLlm5g+B8UeI8gSKl1VQwENszGyjUPZpP8bOtfLI".freeze
+  OPERATOR_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAID9N6FajZEIJej12HU+pBwvDErihyb6/8P/wcgRKmM9n".freeze
+  Instance = Struct.new(:name, :logger, :transport, :state_path)
 
   def setup
-    @root = Dir.mktmpdir
+    @root = File.realpath(Dir.mktmpdir)
     @vm_dir = File.join(@root, ".kitchen", "virtualbox-#{TOKEN}")
     FileUtils.mkdir_p(@vm_dir)
     @driver = Kitchen::Driver::Virtualbox.new(kitchen_root: @root, vboxmanage: "/usr/bin/false")
-    @driver.finalize_config!(Instance.new("source", Logger.new(File::NULL), {}))
+    @driver.finalize_config!(Instance.new("source", Logger.new(File::NULL), {}, File.join(@root, ".kitchen", "source.yml")))
     @state = { virtualbox_token: TOKEN, virtualbox_uuid: TOKEN, virtualbox_name: "source" }
     @history = File.join(@vm_dir, "no-kitchen-key")
     File.write(@history, TOKEN)
@@ -45,18 +50,107 @@ class PackageTest < Minitest::Test
     assert_refused(@state, /Cannot safely remove the Kitchen-injected SSH key/)
   end
 
-  def test_failed_key_injection_invalidates_history_before_touching_the_guest
+  def test_failed_key_injection_records_the_possible_authorized_key_before_touching_the_guest
     history = @history
-    @driver.define_singleton_method(:install_guest_key) do |*|
-      raise "History still present" if File.exist?(history)
+    @driver.define_singleton_method(:run_guest_shell) do |uuid, user, args, _|
+      next "/home/vagrant\n" if args.fetch(2) == "kitchen-key-home"
+
+      key = args.last.split.take(2).join(" ")
+      expected = { "version" => 1, "uuid" => uuid, "keys" => [[user, "/home/vagrant", key]] }
+      raise "Bootstrap was not recorded" unless JSON.parse(File.read(history)) == expected
 
       raise Kitchen::ActionFailed, "Guest control failed"
     end
 
     error = assert_raises(Kitchen::ActionFailed) { @driver.send(:configure_ssh, TOKEN, @state) }
     assert_equal("Guest control failed", error.message)
-    refute_path_exists(@history)
-    assert_refused(@state.reject { |key, _| key == :virtualbox_key_injected }, /Cannot safely remove the Kitchen-injected SSH key/)
+    assert_match(/\Assh-ed25519 /, JSON.parse(File.read(@history)).fetch("keys").first.last)
+  end
+
+  def test_tracks_every_bootstrap_account_even_when_credentials_change
+    home = "/custom home"
+    @driver.define_singleton_method(:run_guest_shell) do |_, user, args, _|
+      next "#{home}/#{user}\n" if args.fetch(2) == "kitchen-key-home"
+    end
+
+    @driver.send(:configure_ssh, TOKEN, @state)
+    @driver.instance.transport[:username] = "deploy"
+    @driver.send(:configure_ssh, TOKEN, @state)
+    @driver.instance.transport[:ssh_key] = "/operator/key"
+    @driver.send(:configure_ssh, TOKEN, @state)
+
+    history = JSON.parse(File.read(@history)).fetch("keys")
+    assert_equal([["vagrant", "#{home}/vagrant"], ["deploy", "#{home}/deploy"]], history.map { |entry| entry.take(2) })
+    assert_equal(1, history.map(&:last).uniq.size)
+    assert_match(/\Assh-ed25519 /, history.first.last)
+    refute(@state.key?(:ssh_key))
+  end
+
+  def test_packages_a_verified_copy_and_preserves_operator_key_bytes
+    options = 'from="10.0.0.1",command="echo \"quoted command\""'
+    unusual_key = ED25519.sub("Llm", "Ll\fm")
+    source_keys = <<~KEYS + "\t#{OPERATOR_KEY} no final newline"
+      # #{ED25519} is a comment
+      #{OPERATOR_KEY} #{ED25519} is an operator key comment
+      #{ED25519} changed generated key comment
+      #{options} #{ED25519} with options
+      #{ED25519}\r
+      #{unusual_key}
+    KEYS
+    expected_keys = source_keys.lines.values_at(0, 1, 6).join
+    mock_key_export(source_keys: source_keys)
+
+    assert_equal(@output, @driver.package(@state))
+    assert_equal(expected_keys, IO.popen(["/usr/bin/tar", "-xOf", @output, "disk.vmdk"], &:read))
+    assert_equal(source_keys, File.binread(File.join(@vm_dir, "source.vdi")))
+    assert_empty(Dir.glob(File.join(@vm_dir, "package-export-*")))
+  end
+
+  def test_packages_a_copy_with_the_generated_key_already_absent
+    mock_key_export(source_keys: nil)
+
+    assert_equal(@output, @driver.package(@state))
+    refute_path_exists(File.join(@guest_home, ".ssh", "authorized_keys"))
+  end
+
+  def test_refuses_guest_control_without_verified_output_and_cleans_up_copy
+    mock_key_export(source_keys: "#{ED25519}\n", guest_result: "")
+
+    assert_refused(@state, /Could not verify the Kitchen-generated SSH key/)
+    assert_empty(Dir.glob(File.join(@vm_dir, "package-export-*")))
+    refute_path_exists(@output)
+  end
+
+  def test_refuses_global_and_per_vm_internal_overrides_before_boot
+    %i{global copy}.each do |scope|
+      mock_key_export(source_keys: nil, extra_data: { scope => "Clé : VBoxInternal/Devices/override, Valeur : activé\n" })
+
+      assert_refused(@state, /Remove VirtualBox VBoxInternal overrides/)
+      assert_empty(Dir.glob(File.join(@vm_dir, "package-export-*")))
+      refute_path_exists(@output)
+    end
+  end
+
+  def test_refuses_when_generated_key_points_to_a_symlink
+    mock_key_export(source_keys: nil)
+    FileUtils.mkdir_p(File.join(@guest_home, ".ssh"))
+    operator_file = File.join(@root, "operator-keys")
+    File.write(operator_file, "#{OPERATOR_KEY}\n#{ED25519}\n")
+    File.symlink(operator_file, File.join(@guest_home, ".ssh", "authorized_keys"))
+
+    assert_refused(@state, /guest command failed/)
+    assert_equal("#{OPERATOR_KEY}\n#{ED25519}\n", File.read(operator_file))
+    assert_empty(Dir.glob(File.join(@vm_dir, "package-export-*")))
+    refute_path_exists(@output)
+  end
+
+  def test_refuses_publication_and_records_a_copy_when_cleanup_fails
+    mock_key_export(source_keys: nil, cleanup_failure: true)
+
+    assert_refused(@state, /Could not clean up VirtualBox export copy/)
+    assert_equal(1, Dir.glob(File.join(@vm_dir, "package-export-*")).size)
+    assert_refused(@state, /remove the previous VirtualBox export copy/)
+    refute_path_exists(@output)
   end
 
   def test_refuses_vmdk_before_export
@@ -237,19 +331,100 @@ class PackageTest < Minitest::Test
 
   private
 
+  def mock_key_export(source_keys:, guest_result: nil, cleanup_failure: false, extra_data: {})
+    @guest_home = File.join(@root, "guest home")
+    user = Etc.getpwuid.name
+    keys = File.join(@guest_home, ".ssh", "authorized_keys")
+    FileUtils.mkdir_p(File.dirname(keys))
+    File.write(keys, source_keys) if source_keys
+    File.write(@history, JSON.generate(version: 1, uuid: TOKEN, keys: [[user, @guest_home, ED25519]]))
+    mock_export { |appliance| write_appliance(appliance) }
+    source = @driver.method(:vbox)
+    source_disk = File.join(@vm_dir, "source.vdi")
+    File.write(source_disk, source_keys.to_s)
+    guest_home = @guest_home
+    clone_info = { "VMState" => "poweroff", "nic1" => "nat", "nic2" => "intnet", "vrde" => "on",
+                   "clipboard" => "bidirectional", "draganddrop" => "disabled", "usb" => "on", "ehci" => "off",
+                   "xhci" => "off", "audio" => "none", "storagecontrollername0" => "SATA" }
+    clone_disk = nil
+    clone_uuid = nil
+    clone_registered = false
+    test = self
+    @driver.define_singleton_method(:vbox) do |*args|
+      case args
+      in ["clonevm", PackageTest::TOKEN, "--mode", "machine", "--options", "KeepAllMACs,KeepHwUUIDs", "--name", name,
+        "--uuid", uuid, "--basefolder", directory, "--register"]
+        clone_uuid = uuid
+        clone_registered = true
+        clone_disk = File.join(directory, "clone.vdi")
+        details = File.join(directory, "clone.vbox")
+        FileUtils.cp(source_disk, clone_disk)
+        File.write(details, "<VirtualBox><Machine><Hardware/></Machine></VirtualBox>")
+        clone_info.merge!("name" => name, "UUID" => uuid, "CfgFile" => details,
+          '"SATA-0-0"' => clone_disk, '"SATA-ImageUUID-0-0"' => CLONE_DISK)
+      in ["list", "vms"]
+        source.call(*args) + (clone_registered ? %("#{clone_info.fetch("name")}" {#{clone_uuid}}\n) : "")
+      in ["list", "hdds"]
+        ""
+      in ["showvminfo", target, *] if target == clone_uuid
+        clone_info.map { |key, value| %{#{key}="#{value}"\n} }.join
+      in ["showmediuminfo", "disk", disk] if disk == clone_disk
+        "Parent UUID: base\nType: normal (base)\nStorage format: vdi\nIn use by VMs: clone (UUID: #{clone_uuid})\n"
+      in ["getextradata", target, "enumerate"] if target == "global" || target == clone_uuid
+        extra_data.fetch(target == "global" ? :global : :copy, "")
+      in ["modifyvm", target, *options]
+        test.assert_equal(clone_uuid, target)
+        test.assert_equal("poweroff", clone_info["VMState"])
+        keys_by_option = { "--clipboard-mode" => "clipboard", "--drag-and-drop" => "draganddrop", "--usb-ohci" => "usb",
+                           "--usb-ehci" => "ehci", "--usb-xhci" => "xhci" }
+        options.each_slice(2) { |option, value| clone_info[keys_by_option.fetch(option, option.delete_prefix("--"))] = value }
+      in ["startvm", target, "--type", "headless"]
+        test.assert_empty(extra_data, "The export copy must not boot with internal settings overrides")
+        test.assert_equal(clone_uuid, target)
+        test.assert_equal(%w{off disabled off none none}, clone_info.values_at("vrde", "clipboard", "usb", "nic1", "nic2"))
+        clone_info["VMState"] = "running"
+      in ["controlvm", target, operation] if %w{acpipowerbutton poweroff}.include?(operation)
+        test.assert_equal(clone_uuid, target)
+        clone_info["VMState"] = "poweroff"
+      in ["export", target, "--output", appliance, "--ovf20"]
+        test.assert_equal(clone_uuid, target, "Must export the scrubbed clone")
+        test.assert_equal(%w{on bidirectional on nat intnet poweroff}, clone_info.values_at("vrde", "clipboard", "usb", "nic1", "nic2", "VMState"))
+        test.send(:write_appliance, appliance, disk: File.exist?(keys) ? File.read(keys) : "empty guest disk")
+      in ["unregistervm", target, "--delete"]
+        test.assert_equal(clone_uuid, target)
+        raise Kitchen::ActionFailed, "unregister failed" if cleanup_failure
+
+        clone_registered = false
+      else
+        source.call(*args)
+      end
+    end
+    @driver.define_singleton_method(:run_guest_shell) do |target, account, args, _|
+      test.assert_equal(clone_uuid, target)
+      test.assert_equal(user, account)
+      test.assert_equal(guest_home, args.fetch(4))
+      next guest_result if guest_result
+
+      output, status = Open3.capture2e({ "HOME" => guest_home }, "/bin/sh", *args)
+      raise Kitchen::ActionFailed, "guest command failed: #{output}" unless status.success?
+
+      output
+    end
+  end
+
   def assert_portable_export(xml)
     refute_match(%r{Forwarding|Security/(?:ServerCertificate|ServerPrivateKey|CACertificate)}, xml)
     assert_includes(xml, "localhost-reachable=")
     assert_includes(xml, "Security/Method")
   end
 
-  def write_appliance(appliance, hardware: "")
-    File.write(File.join(File.dirname(appliance), "disk.vmdk"), "exported disk")
+  def write_appliance(appliance, hardware: "", disk: "exported disk")
+    File.write(File.join(File.dirname(appliance), "disk.vmdk"), disk)
     File.write(appliance, <<~XML)
       <Envelope xmlns="http://schemas.dmtf.org/ovf/envelope/2"
                 xmlns:ovf="http://schemas.dmtf.org/ovf/envelope/2"
                 xmlns:vbox="http://www.virtualbox.org/ovf/machine">
-        <References><File ovf:href="disk.vmdk" ovf:size="13"/></References>
+        <References><File ovf:href="disk.vmdk" ovf:size="#{disk.bytesize}"/></References>
         <VirtualSystem><vbox:Machine><Hardware>#{hardware}</Hardware></vbox:Machine></VirtualSystem>
       </Envelope>
     XML

@@ -17,6 +17,7 @@ require "tmpdir" unless defined?(Dir.mktmpdir)
 require_relative "virtualbox/network"
 require_relative "virtualbox/owned_media"
 require_relative "virtualbox/package"
+require_relative "virtualbox/ssh_keys"
 
 module Kitchen
   module Driver
@@ -51,6 +52,7 @@ module Kitchen
       include VirtualboxNetwork
       include VirtualboxOwnedMedia
       include VirtualboxPackage
+      include VirtualboxSshKeys
 
       module RestoreTransportGuard
         def connection(state, &block)
@@ -757,7 +759,7 @@ module Kitchen
           vbox("import", appliance, "--options", "importtovdi", "--vsys", "0", "--vmname", state.fetch(:virtualbox_name), "--basefolder", directory, *hardware_options)
         end
         uuid = registered_uuid(state) || raise(ActionFailed, "VirtualBox did not register #{state[:virtualbox_name]}")
-        File.write(key_history_path(state), uuid, mode: "wx", perm: 0o600)
+        record_clean_key_history(state, uuid)
         uuid
       rescue Box::LocalArchive::InvalidBox => e
         raise ActionFailed, e.message
@@ -823,29 +825,18 @@ module Kitchen
 
         user = transport[:username]
         user = "vagrant" if user.nil? || user == "root"
-        # Guest control can change authorized_keys even if it reports failure.
-        invalidate_key_history(state)
+        history = recorded_key_history(state, uuid)
         state[:virtualbox_key_injected] = true
         checkpoint(state)
         state[:ssh_key] = Box::SshBootstrap.install(vm_directory(state), runner: method(:command)) do |arguments|
-          install_guest_key(uuid, user, arguments)
+          install_guest_key(uuid, user, arguments, state, history)
         end
         state[:username] = user
         state[:virtualbox_generated_key] = true
         state[:virtualbox_generated_key_user] = true
       end
 
-      def key_history_path(state)
-        File.join(vm_directory(state), "no-kitchen-key")
-      end
-
-      def invalidate_key_history(state)
-        File.delete(key_history_path(state))
-      rescue Errno::ENOENT
-        nil
-      end
-
-      def install_guest_key(uuid, user, arguments)
+      def run_guest_shell(uuid, user, arguments, failure)
         Tempfile.create("kitchen-vbox-password") do |password|
           password.write("vagrant\n")
           password.flush
@@ -854,7 +845,7 @@ module Kitchen
             vbox("guestcontrol", uuid, "run", "--username", user, "--passwordfile", password.path, "--exe", "/bin/sh",
               "--timeout", "10000", "--", *arguments)
           rescue ActionFailed => e
-            raise ActionFailed, "Could not bootstrap SSH through VirtualBox Guest Additions: #{e.message}" if
+            raise ActionFailed, "#{failure}: #{e.message}" if
               Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
 
             sleep 2
