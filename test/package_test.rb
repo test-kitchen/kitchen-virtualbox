@@ -531,6 +531,15 @@ class PackageTest < Minitest::Test
     assert_equal(@state, file.read)
   end
 
+  def test_publication_does_not_hide_unexpected_ssh_cleanup_errors
+    skip "Requires Core publication locking" unless Kitchen::StateFile.method_defined?(:with_publication_lock)
+
+    prepare_publication
+    @driver.instance.transport.define_singleton_method(:cleanup!) { raise Kitchen::ActionFailed, "unexpected failure" }
+    error = assert_raises(Kitchen::ActionFailed) { @driver.publish(@state) }
+    assert_equal("unexpected failure", error.message)
+  end
+
   def test_publication_requires_explicit_registry_credentials_and_exact_coordinates
     skip "Requires the shared Cinc Boxes client" unless shared_client? && Kitchen::StateFile.method_defined?(:with_publication_lock)
 
@@ -598,7 +607,9 @@ class PackageTest < Minitest::Test
                  publish_box: "team/ubuntu", publish_version: "1.2.3" }
     @driver = Kitchen::Driver::Virtualbox.new(settings.merge(overrides))
     file = Kitchen::StateFile.new(@root, "source")
-    @driver.finalize_config!(Instance.new("source", Logger.new(File::NULL), { name: "ssh" }, file.path))
+    transport = { name: "ssh" }
+    transport.define_singleton_method(:cleanup!) { raise Net::SSH::Disconnect, "guest shut down" }
+    @driver.finalize_config!(Instance.new("source", Logger.new(File::NULL), transport, file.path))
     @state.merge!(virtualbox_name: "kitchen-source-#{TOKEN}", last_action: "verify", last_action_id: SecureRandom.uuid,
       instance_session_id: SecureRandom.uuid)
     file.write(@state)

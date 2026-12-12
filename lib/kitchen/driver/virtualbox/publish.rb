@@ -26,6 +26,7 @@ module Kitchen
             raise ActionFailed, "Publish a prepared Linux arm64 or amd64 VirtualBox guest with Kitchen-generated SSH access"
           end
 
+          close_stopped_guest_session
           registry = publication_registry(architecture)
           source = publication_source(saved)
           check = lambda do
@@ -44,6 +45,15 @@ module Kitchen
       end
 
       private
+
+      # Build reuses the verification transport. The seal hook has already
+      # stopped the SSH server, so drain its disconnect before the upload.
+      def close_stopped_guest_session
+        require "net/ssh" unless defined?(Net::SSH::Disconnect)
+        instance.transport.cleanup!
+      rescue Net::SSH::Disconnect, EOFError, Errno::ECONNRESET, Errno::EPIPE
+        debug("The powered-off VirtualBox guest already closed its SSH session")
+      end
 
       def verify_publication_state(state, saved)
         unless state == saved && saved[:last_action] == "verify" && saved[:last_error].nil? &&
