@@ -339,6 +339,19 @@ class BlankDiskTest < Minitest::Test
     first = start_kitchen_create
     wait_for_file(first_entered, first)
     second = start_kitchen_create("-r", probe)
+    if Kitchen::StateFile.method_defined?(:with_publication_lock)
+      # Core refuses concurrent actions before the driver's blocking lock.
+      rejected_output, rejected_child = second
+      assert rejected_child.join(30), "Concurrent create did not return"
+      refute rejected_child.value.success?
+      assert_match(/Lifecycle action or publication already running/, rejected_output.read)
+      refute_path_exists second_entered
+      refute_path_exists state_reads
+      rejected_output.close
+      FileUtils.touch(release)
+      assert first.last.join(30), "First create did not finish"
+      second = start_kitchen_create("-r", probe)
+    end
     wait_for_file(second_entered, second)
     FileUtils.touch(release)
     [first, second].each do |output, child|

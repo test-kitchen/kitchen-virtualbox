@@ -22,13 +22,13 @@ module Kitchen
 
       private
 
-      def package_stopped_vm(state)
+      def package_stopped_vm(state, output: nil, expected_architecture: nil)
         unless state[:virtualbox_token] && state[:virtualbox_uuid] && state[:virtualbox_name]
           raise ActionFailed, "Create the Kitchen instance before packaging it"
         end
 
         key_history = export_key_history(state)
-        output = File.join(config[:kitchen_root], "#{instance.name}.box")
+        output ||= File.join(config[:kitchen_root], "#{instance.name}.box")
         raise ActionFailed, "Package already exists: #{output}" if File.exist?(output) || File.symlink?(output)
 
         uuid = registered_uuid(state)
@@ -41,6 +41,10 @@ module Kitchen
         require_no_export_clone(directory)
         components, attachments = verify_package_source(uuid, state, key_history)
         architecture = package_architecture(details)
+        if expected_architecture && (architecture != expected_architecture || key_history.empty? || !defined?(Box::Package))
+          raise ActionFailed, "VirtualBox publication requires the checked architecture and SSH export copy"
+        end
+
         verify = lambda do
           unless verify_package_source(uuid, state, key_history) == [components, attachments]
             raise ActionFailed, "VirtualBox media changed while packaging the instance"
