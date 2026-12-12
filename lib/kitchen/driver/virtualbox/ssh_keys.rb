@@ -84,6 +84,7 @@ module Kitchen
             # This disk is disposable. Keep the existing file's owner, mode and ACLs.
             touch -r "$keys" "$temp"
             cat "$temp" > "$keys"
+            cmp -s "$temp" "$keys"
             touch -r "$temp" "$keys"
           fi
           awk -v type="$3" -v blob="$4" -v verify=1 "$5" "$keys" > /dev/null
@@ -91,6 +92,17 @@ module Kitchen
         printf '%s\n' kitchen-key-verified
       SH
 
+      CHECK_HOST_KEYS = <<~'SH'.freeze
+        set -eu
+        [ -r /etc/ssh ] && [ -x /etc/ssh ] || exit 1
+        for key in /etc/ssh/ssh_host_*_key; do
+          [ ! -e "$key" ] && [ ! -L "$key" ] || exit 1
+        done
+        printf '%s\n' kitchen-host-keys-absent
+      SH
+      HOST_KEY_ERROR = "Cannot verify that SSH host keys are absent. Prepare the guest to generate them only on networked boot.".freeze
+
+      private_constant :CHECK_HOST_KEYS, :HOST_KEY_ERROR
       private_constant :USERNAME, :PUBLIC_KEY, :KEY_HISTORY_ERROR, :BOOTSTRAP_ERROR, :SCRUB_ERROR,
         :CHECK_HOME, :CHECK_KEY_PATH, :KEY_FILTER, :SCRUB_KEY
 
@@ -151,7 +163,7 @@ module Kitchen
       def install_guest_key(uuid, user, arguments, state, history)
         unless history
           invalidate_key_history(state)
-          return run_guest_shell(uuid, user, arguments, BOOTSTRAP_ERROR)
+          return write_guest_key(uuid, user, arguments, state)
         end
 
         home_script = CHECK_HOME + "printf '%s\\n' \"$home\"\n"
@@ -172,15 +184,29 @@ module Kitchen
         File.open(File.dirname(path), &:fsync)
 
         guarded = CHECK_HOME + CHECK_KEY_PATH + "export HOME=\"$home\"\nshift 2\n" + arguments.fetch(1)
-        run_guest_shell(uuid, user, ["-c", guarded, arguments.fetch(2), user, home, *arguments.drop(3)], BOOTSTRAP_ERROR)
+        write_guest_key(uuid, user, ["-c", guarded, arguments.fetch(2), user, home, *arguments.drop(3)], state)
+      end
+
+      def write_guest_key(uuid, user, arguments, state)
+        # The read-only home probe can be retried without invalidating a clean import.
+        state[:virtualbox_key_injected] = true
+        checkpoint(state)
+        run_guest_shell(uuid, user, arguments, BOOTSTRAP_ERROR)
       end
 
       def scrub_guest_keys(uuid, entries)
         entries.each do |user, home, key|
           type, blob = key.split
-          result = run_guest_shell(uuid, user, ["-c", SCRUB_KEY, "kitchen-key-export", user, home, type, blob, KEY_FILTER], SCRUB_ERROR)
+          # Only retry the read-only Guest Additions readiness probe. A failed write
+          # may have left a partial file that would pass an absence-only check.
+          run_guest_shell(uuid, user, ["-c", CHECK_HOME, "kitchen-key-ready", user, home], SCRUB_ERROR)
+          args = ["-c", SCRUB_KEY, "kitchen-key-export", user, home, type, blob, KEY_FILTER]
+          result = run_guest_shell(uuid, user, args, SCRUB_ERROR, retry_on_failure: false)
           raise ActionFailed, SCRUB_ERROR unless result.chomp == "kitchen-key-verified"
         end
+
+        result = run_guest_shell(uuid, entries.first.first, ["-c", CHECK_HOST_KEYS], HOST_KEY_ERROR, retry_on_failure: false)
+        raise ActionFailed, HOST_KEY_ERROR unless result.chomp == "kitchen-host-keys-absent"
       end
     end
   end

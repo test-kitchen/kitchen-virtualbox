@@ -141,6 +141,7 @@ module Kitchen
         return unless state[:virtualbox_token]
 
         directory = vm_directory(state)
+        require_no_export_clone(directory)
         uuid = registered_uuid(state)
         verify_clone_destination(state, directory) unless uuid || state[:virtualbox_linked_media]
         managed_vm_info(state) if uuid && (state[:virtualbox_restore_pending] || state[:virtualbox_linked_clone])
@@ -237,6 +238,10 @@ module Kitchen
       private
 
       def reset_missing_vm(state)
+        require_no_export_clone(vm_directory(state))
+        state.delete(:ssh_key) if state.delete(:virtualbox_generated_key)
+        state.delete(:username) if state.delete(:virtualbox_generated_key_user)
+        state.delete(:virtualbox_key_injected)
         %i{virtualbox_token virtualbox_uuid virtualbox_owned_media virtualbox_media_identities
            virtualbox_blank_disk virtualbox_blank_disk_uuid virtualbox_disk_size_mib}.each { |key| state.delete(key) }
         prepare_state(state)
@@ -750,7 +755,12 @@ module Kitchen
         FileUtils.mkdir_p(directory, mode: 0o700)
         invalidate_key_history(state)
         Dir.mktmpdir("box-", directory) do |staging|
-          Box::LocalArchive.new(source, provider: "virtualbox").extract(staging) { |*args| command(*args) }
+          metadata = Box::LocalArchive.new(source, provider: "virtualbox").extract(staging) { |*args| command(*args) }
+          architecture = metadata["architecture"]
+          if %w{arm64 amd64}.include?(architecture) && architecture != Box::Catalog.host_architecture
+            raise ActionFailed, "Cannot import a #{architecture} VirtualBox box on a #{Box::Catalog.host_architecture} host"
+          end
+
           appliance = File.join(staging, "box.ovf")
           unless File.file?(appliance) && !File.symlink?(appliance)
             raise ActionFailed, "VirtualBox box is missing a regular box.ovf: #{source}"
@@ -826,8 +836,6 @@ module Kitchen
         user = transport[:username]
         user = "vagrant" if user.nil? || user == "root"
         history = recorded_key_history(state, uuid)
-        state[:virtualbox_key_injected] = true
-        checkpoint(state)
         state[:ssh_key] = Box::SshBootstrap.install(vm_directory(state), runner: method(:command)) do |arguments|
           install_guest_key(uuid, user, arguments, state, history)
         end
@@ -836,7 +844,7 @@ module Kitchen
         state[:virtualbox_generated_key_user] = true
       end
 
-      def run_guest_shell(uuid, user, arguments, failure)
+      def run_guest_shell(uuid, user, arguments, failure, retry_on_failure: true)
         Tempfile.create("kitchen-vbox-password") do |password|
           password.write("vagrant\n")
           password.flush
@@ -845,7 +853,7 @@ module Kitchen
             vbox("guestcontrol", uuid, "run", "--username", user, "--passwordfile", password.path, "--exe", "/bin/sh",
               "--timeout", "10000", "--", *arguments)
           rescue ActionFailed => e
-            raise ActionFailed, "#{failure}: #{e.message}" if
+            raise ActionFailed, "#{failure}: #{e.message}" if !retry_on_failure ||
               Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
 
             sleep 2

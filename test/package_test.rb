@@ -20,6 +20,10 @@ class PackageTest < Minitest::Test
     @driver = Kitchen::Driver::Virtualbox.new(kitchen_root: @root, vboxmanage: "/usr/bin/false")
     @driver.finalize_config!(Instance.new("source", Logger.new(File::NULL), {}, File.join(@root, ".kitchen", "source.yml")))
     @state = { virtualbox_token: TOKEN, virtualbox_uuid: TOKEN, virtualbox_name: "source" }
+    @disk = File.join(@vm_dir, "source.vdi")
+    File.write(@disk, "source disk")
+    @media_id = SecureRandom.uuid
+    @state[:virtualbox_media_identities] = { @media_id.to_sym => [@disk, File.stat(@disk).dev, File.stat(@disk).ino] }
     @history = File.join(@vm_dir, "no-kitchen-key")
     File.write(@history, TOKEN)
     Kitchen::StateFile.new(@root, "source").write(@state)
@@ -65,6 +69,20 @@ class PackageTest < Minitest::Test
     error = assert_raises(Kitchen::ActionFailed) { @driver.send(:configure_ssh, TOKEN, @state) }
     assert_equal("Guest control failed", error.message)
     assert_match(/\Assh-ed25519 /, JSON.parse(File.read(@history)).fetch("keys").first.last)
+  end
+
+  def test_bootstrap_retry_after_a_failed_home_probe_records_the_key
+    fail_probe = true
+    @driver.define_singleton_method(:run_guest_shell) do |*|
+      raise Kitchen::ActionFailed, "Guest Additions unavailable" if fail_probe
+
+      "/home/vagrant\n"
+    end
+    assert_raises(Kitchen::ActionFailed) { @driver.send(:configure_ssh, TOKEN, @state) }
+    fail_probe = false
+    recovered = Kitchen::StateFile.new(@root, "source").read
+    @driver.send(:configure_ssh, TOKEN, recovered)
+    assert_equal("vagrant", @driver.send(:export_key_history, recovered).first.first)
   end
 
   def test_tracks_every_bootstrap_account_even_when_credentials_change
@@ -150,6 +168,150 @@ class PackageTest < Minitest::Test
     assert_refused(@state, /Could not clean up VirtualBox export copy/)
     assert_equal(1, Dir.glob(File.join(@vm_dir, "package-export-*")).size)
     assert_refused(@state, /remove the previous VirtualBox export copy/)
+    error = assert_raises(Kitchen::ActionFailed) { @driver.destroy(@state) }
+    assert_match(/package-export-/, error.message)
+    assert_path_exists(@history)
+    refute_path_exists(@output)
+  end
+
+  def test_refuses_to_export_or_delete_replaced_copy_media
+    %w{modifyvm controlvm export}.each do |operation|
+      mock_key_export(source_keys: "#{ED25519}\n#{OPERATOR_KEY}\n")
+      provider = @driver.method(:vbox)
+      calls = []
+      @driver.define_singleton_method(:vbox) do |*args|
+        calls << args.first
+        provider.call(*args).tap do
+          if args.first == operation && calls.count(operation) == 1
+            disk = vm_info(args[1]).fetch('"SATA-0-0"')
+            File.write("#{disk}.new", "replacement")
+            File.rename("#{disk}.new", disk)
+          end
+        end
+      end
+      assert_refused(@state, /export copy.*disk/i)
+      refute_includes calls, "unregistervm"
+      refute_includes calls, "startvm" if operation == "modifyvm"
+      refute_includes calls, "export" unless operation == "export"
+      refute_path_exists(@output)
+      copy = Dir.glob(File.join(@vm_dir, "package-export-*")).fetch(0)
+      assert_equal("replacement", File.read(File.join(copy, "clone.vdi")))
+      FileUtils.remove_entry_secure(copy)
+    end
+  end
+
+  def test_preserves_unverified_files_after_the_copy_disappears
+    mock_key_export(source_keys: "#{ED25519}\n#{OPERATOR_KEY}\n")
+    provider = @driver.method(:vbox)
+    disappeared = false
+    @driver.define_singleton_method(:vbox) do |*args|
+      if disappeared && args.first == "list"
+        next args.last == "vms" ? %("source" {#{PackageTest::TOKEN}}\n) : ""
+      end
+
+      provider.call(*args).tap do
+        if args.first == "export"
+          disk = vm_info(args[1]).fetch('"SATA-0-0"')
+          File.write("#{disk}.new", "unowned")
+          File.rename("#{disk}.new", disk)
+          disappeared = true
+        end
+      end
+    end
+
+    assert_refused(@state, /Could not clean up VirtualBox export copy/)
+    disk = Dir.glob(File.join(@vm_dir, "package-export-*", "clone.vdi")).fetch(0)
+    assert_equal("unowned", File.read(disk))
+    refute_path_exists(@output)
+  end
+
+  def test_refuses_a_replacement_disk_or_missing_ownership
+    mock_export { |appliance| write_appliance(appliance) }
+    File.write("#{@disk}.replacement", "unrelated data")
+    File.rename("#{@disk}.replacement", @disk)
+    assert_refused(@state, /disk ownership/)
+    assert_equal("unrelated data", File.read(@disk))
+    @state.delete(:virtualbox_media_identities)
+    Kitchen::StateFile.new(@root, "source").write(@state)
+    assert_refused(@state, /disk ownership/)
+    refute_path_exists(@output)
+  end
+
+  def test_refuses_a_different_medium_at_the_recorded_path
+    @media_id = SecureRandom.uuid
+    mock_export { |appliance| write_appliance(appliance) }
+
+    assert_refused(@state, /disk ownership/)
+    refute_path_exists(@output)
+  end
+
+  def test_rechecks_disk_identity_after_tar
+    mock_export { |appliance| write_appliance(appliance) }
+    disk = @disk
+    command = @driver.method(:command)
+    @driver.define_singleton_method(:command) do |*args|
+      command.call(*args).tap do
+        if args.first == "/usr/bin/tar"
+          File.write("#{disk}.replacement", "replacement")
+          File.rename("#{disk}.replacement", disk)
+        end
+      end
+    end
+
+    assert_refused(@state, /disk ownership/)
+    refute_path_exists(@output)
+  end
+
+  def test_replacement_vm_records_its_own_bootstrap_history
+    @state.merge!(virtualbox_key_injected: true, virtualbox_generated_key: true,
+      virtualbox_generated_key_user: true, ssh_key: "old key", username: "old user")
+    @driver.send(:reset_missing_vm, @state)
+    refute(@state.key?(:ssh_key))
+    refute(@state.key?(:username))
+    uuid = SecureRandom.uuid
+    @state[:virtualbox_uuid] = uuid
+    FileUtils.mkdir_p(@driver.send(:vm_directory, @state))
+    @driver.send(:record_clean_key_history, @state, uuid)
+    @driver.define_singleton_method(:run_guest_shell) { |*| "/home/vagrant\n" }
+    @driver.send(:configure_ssh, uuid, @state)
+    entries = @driver.send(:export_key_history, @state)
+    assert_equal([%w{vagrant /home/vagrant}], entries.map { |entry| entry.take(2) })
+  end
+
+  def test_interrupted_key_write_is_never_retried_on_the_damaged_copy
+    mock_key_export(source_keys: "#{ED25519}\n#{OPERATOR_KEY}\n")
+    @driver.singleton_class.remove_method(:run_guest_shell)
+    provider = @driver.method(:vbox)
+    home = @guest_home
+    writes = 0
+    @driver.define_singleton_method(:vbox) do |*args|
+      next provider.call(*args) unless args.first == "guestcontrol"
+
+      script = args.drop(args.index("--") + 1)
+      if script.fetch(2) == "kitchen-key-export"
+        writes += 1
+        script[1] = "cat() { printf partial; return 1; }\n" + script.fetch(1) if writes == 1
+      end
+      output, status = Open3.capture2e({ "HOME" => home }, "/bin/sh", *script)
+      raise Kitchen::ActionFailed, "interrupted write" unless status.success?
+
+      output
+    end
+
+    assert_refused(@state, /interrupted write/)
+    assert_equal(1, writes)
+    refute_path_exists(@output)
+    assert_empty(Dir.glob(File.join(@vm_dir, "package-export-*")))
+
+    mock_key_export(source_keys: File.read(@disk))
+    assert_equal(@output, @driver.package(@state))
+    assert_equal("#{OPERATOR_KEY}\n", IO.popen(["/usr/bin/tar", "-xOf", @output, "disk.vmdk"], &:read))
+  end
+
+  def test_refuses_copy_with_generated_host_keys
+    mock_key_export(source_keys: "#{ED25519}\n#{OPERATOR_KEY}\n")
+    File.write(File.join(@guest_home, "ssh_host_ed25519_key"), "host identity")
+    assert_refused(@state, /SSH host keys/)
     refute_path_exists(@output)
   end
 
@@ -365,7 +527,7 @@ class PackageTest < Minitest::Test
       in ["list", "vms"]
         source.call(*args) + (clone_registered ? %("#{clone_info.fetch("name")}" {#{clone_uuid}}\n) : "")
       in ["list", "hdds"]
-        ""
+        source.call(*args) + (clone_registered ? "\nUUID: #{CLONE_DISK}\nParent UUID: base\nLocation: #{clone_disk}\n" : "")
       in ["showvminfo", target, *] if target == clone_uuid
         clone_info.map { |key, value| %{#{key}="#{value}"\n} }.join
       in ["showmediuminfo", "disk", disk] if disk == clone_disk
@@ -394,19 +556,21 @@ class PackageTest < Minitest::Test
         test.assert_equal(clone_uuid, target)
         raise Kitchen::ActionFailed, "unregister failed" if cleanup_failure
 
+        File.delete(clone_disk, clone_info.fetch("CfgFile"))
         clone_registered = false
       else
         source.call(*args)
       end
     end
-    @driver.define_singleton_method(:run_guest_shell) do |target, account, args, _|
+    @driver.define_singleton_method(:run_guest_shell) do |target, account, args, failure, **_|
       test.assert_equal(clone_uuid, target)
       test.assert_equal(user, account)
-      test.assert_equal(guest_home, args.fetch(4))
+      test.assert_equal(guest_home, args.fetch(4)) if args.length > 2
       next guest_result if guest_result
 
+      args[1] = args.fetch(1).gsub("/etc/ssh", '"$HOME"')
       output, status = Open3.capture2e({ "HOME" => guest_home }, "/bin/sh", *args)
-      raise Kitchen::ActionFailed, "guest command failed: #{output}" unless status.success?
+      raise Kitchen::ActionFailed, "#{failure}: guest command failed: #{output}" unless status.success?
 
       output
     end
@@ -433,12 +597,15 @@ class PackageTest < Minitest::Test
   def mock_export(disk_name: "source.vdi", extra_medium_info: "", before_import: nil, firmware: nil, nvram: nil,
     platform: "ARM", long_mode: nil, &export)
     disk = File.join(@vm_dir, disk_name)
+    media_id = @media_id
     config = File.join(@vm_dir, "source.vbox")
     File.write(disk, "source disk")
     File.write(config, "source VM configuration")
     @driver.define_singleton_method(:vbox) do |*args|
       case args.first
       when "list"
+        next "UUID: #{media_id}\nParent UUID: base\nLocation: #{disk}\n" if args.last == "hdds"
+
         %("source" {#{PackageTest::TOKEN}}\n)
       when "showvminfo"
         <<~INFO
@@ -451,7 +618,7 @@ class PackageTest < Minitest::Test
           NvramFile="#{nvram}"
           storagecontrollername0="SATA"
           "SATA-0-0"="#{disk}"
-          "SATA-ImageUUID-0-0"="#{PackageTest::TOKEN}"
+          "SATA-ImageUUID-0-0"="#{media_id}"
         INFO
       when "showmediuminfo"
         <<~INFO + extra_medium_info

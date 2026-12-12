@@ -1,10 +1,14 @@
 # Copyright 2026 Dan Webb
 # SPDX-License-Identifier: Apache-2.0
 
+require "digest"
 require "fileutils"
 require "json"
 require "kitchen"
 require "kitchen/driver/base"
+require "kitchen/box/catalog"
+require "kitchen/cli"
+require "kitchen/driver/virtualbox"
 require "minitest/autorun"
 require "open3"
 require "rbconfig"
@@ -45,6 +49,88 @@ class BlankDiskTest < Minitest::Test
     refute File.exist?(disk)
     refute File.exist?(@registry)
     assert_equal "unrelated disk", File.read(@external_disk)
+  end
+
+  def test_exported_box_boots_through_the_local_box_consumer
+    box = export_boot_disk(Kitchen::Box::Catalog.host_architecture)
+    assert_kitchen "destroy"
+    configure(box: box)
+    assert_kitchen "create"
+    assert_equal "running", registry.fetch("state")
+    assert_equal "prepared guest", File.read(registry.fetch("disks").fetch("Storage-0-0"))
+    assert_kitchen "destroy"
+    assert_path_exists(File.join(@root, box))
+    assert_empty JSON.parse(File.read(File.join(@root, "media.json")))
+  end
+
+  def test_rejects_wrong_architecture_from_export_before_import
+    other = Kitchen::Box::Catalog.host_architecture == "arm64" ? "amd64" : "arm64"
+    if defined?(Kitchen::Box::Package)
+      box = export_boot_disk(other)
+      assert_kitchen "destroy"
+      imports = File.read(File.join(@root, "imports.log"))
+    else
+      # Legacy Core can consume a box built with the shared publisher.
+      box = "foreign.box"
+      File.write(File.join(@root, "metadata.json"), JSON.generate(provider: "virtualbox", architecture: other))
+      assert system("tar", "-cf", box, "box.ovf", "metadata.json", chdir: @root)
+      imports = nil
+    end
+    configure(box: box)
+    output, status = kitchen("create")
+    refute status.success?, output
+    assert_includes output, other
+    assert_includes output, Kitchen::Box::Catalog.host_architecture
+    log = File.join(@root, "imports.log")
+    imports ? assert_equal(imports, File.read(log)) : refute_path_exists(log)
+    refute_path_exists(@registry)
+    assert_kitchen "destroy"
+  end
+
+  def test_destroy_recovers_after_a_retained_export_copy_is_resolved
+    catalog = File.join(@root, "catalog")
+    cache = File.join(@root, "cache")
+    Dir.mkdir(catalog)
+    archive = File.join(catalog, "local.box")
+    FileUtils.cp(File.join(@root, "local.box"), archive)
+    entry = { name: "demo", version: "1.0.0", provider: "virtualbox", architecture: Kitchen::Box::Catalog.host_architecture,
+              file: "local.box", bytes: File.size(archive), sha256: Digest::SHA256.file(archive).hexdigest }
+    File.write(File.join(catalog, "manifest.json"), JSON.generate([entry]))
+    configure(box: { "name" => "demo", "version" => "1.0.0" })
+    assert_kitchen "create"
+    leases = Dir.glob(File.join(cache, "*", "leases", "*"))
+    assert_equal 1, leases.size
+    original = registry
+    directory = File.dirname(original.fetch("disks").fetch("Storage-0-0"))
+    original["state"] = "poweroff"
+    original.fetch("disks").delete("Storage-1-0")
+    File.write(@registry, JSON.generate(original))
+    public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPUYYLlm5g+B8UeI8gSKl1VQwENszGyjUPZpP8bOtfLI"
+    File.write(File.join(directory, "no-kitchen-key"), JSON.generate(version: 1, uuid: original.fetch("uuid"),
+      keys: [["vagrant", "/home/vagrant", public_key]]))
+    saved = File.join(@root, ".kitchen", "default-virtualbox.yml")
+    lease = YAML.safe_load_file(saved).fetch("box_cache_lease")
+    output, status = kitchen(export_command)
+    refute status.success?, output
+    assert_includes output, "simulated copy unregister failure"
+    copy_record = File.join(@root, "copy.json")
+    copy = File.dirname(JSON.parse(File.read(copy_record)).fetch("disk"))
+    [export_command, "destroy"].each do |action|
+      output, status = kitchen(action)
+      refute status.success?, output
+      assert_includes output, copy
+      assert_equal original, registry
+      assert_equal lease, YAML.safe_load_file(saved).fetch("box_cache_lease")
+      assert_path_exists leases.first
+      refute_path_exists File.join(@root, "default-virtualbox.box")
+    end
+    File.delete(copy_record)
+    FileUtils.remove_entry_secure(copy)
+    assert_kitchen "destroy"
+    refute_path_exists saved
+    refute_path_exists leases.first
+    refute_path_exists @registry
+    assert_empty JSON.parse(File.read(File.join(@root, "media.json")))
   end
 
   def test_retry_after_attachment_fails_reuses_the_created_disk
@@ -309,14 +395,35 @@ class BlankDiskTest < Minitest::Test
     destination
   end
 
-  def configure(size = nil, lifecycle: nil)
+  def export_command
+    Kitchen::CLI.const_defined?(:SnapshotCLI) ? %w{snapshot export} : "package"
+  end
+
+  def export_boot_disk(architecture)
+    configure
+    assert_kitchen "create"
+    vm = registry
+    vm["state"] = "poweroff"
+    vm["platform"] = architecture == "arm64" ? "ARM" : "x86"
+    vm.fetch("disks").delete("Storage-1-0")
+    File.write(vm.fetch("disks").fetch("Storage-0-0"), "prepared guest")
+    File.write(@registry, JSON.generate(vm))
+    assert_kitchen export_command
+    assert_equal vm, registry
+    "default-virtualbox.box"
+  end
+
+  def configure(size = nil, lifecycle: nil, box: "local.box")
     config = {
-      "driver" => { "name" => "virtualbox", "box" => "local.box", "vboxmanage" => @vboxmanage, "insert_key" => false },
+      "driver" => { "name" => "virtualbox", "box" => box, "vboxmanage" => @vboxmanage, "insert_key" => false },
       "transport" => { "name" => "dummy" },
       "provisioner" => { "name" => "dummy" },
       "platforms" => [{ "name" => "virtualbox" }],
       "suites" => [{ "name" => "default" }],
     }
+    if box.is_a?(Hash)
+      config["driver"].merge!("box_cache" => File.join(@root, "cache"), "box_manifest" => "catalog/manifest.json")
+    end
     config["driver"]["disk_size_mib"] = size unless size.nil?
     config["lifecycle"] = lifecycle if lifecycle
     File.write(File.join(@root, "kitchen.yml"), YAML.dump(config))
@@ -328,7 +435,7 @@ class BlankDiskTest < Minitest::Test
 
   def kitchen(action)
     output, status = Open3.capture2e(RbConfig.ruby, "-I", File.expand_path("../lib", __dir__),
-      kitchen_executable, action, "default-virtualbox", chdir: @root)
+      kitchen_executable, *Array(action), "default-virtualbox", chdir: @root)
     log = File.join(@root, ".kitchen", "logs", "default-virtualbox.log")
     output += File.read(log) if !status.success? && File.file?(log)
     [output, status]

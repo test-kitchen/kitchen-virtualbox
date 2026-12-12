@@ -20,13 +20,16 @@ module Kitchen
       private
 
       def require_no_export_clone(directory)
-        pending = Dir.glob(File.join(directory, "#{EXPORT_CLONE_PREFIX}*"))
+        return unless File.directory?(directory)
+
+        pending = Dir.children(directory).select { |name| name.start_with?(EXPORT_CLONE_PREFIX) }
+          .map { |name| File.join(directory, name) }
         return if pending.empty?
 
         raise ActionFailed, "Inspect and remove the previous VirtualBox export copy before retrying: #{pending.join(", ")}"
       end
 
-      def with_export_clone(source, directory, components)
+      def with_export_clone(source, directory, components, entries)
         uuid = SecureRandom.uuid
         name = "#{EXPORT_CLONE_PREFIX}#{uuid}"
         location = File.join(directory, name)
@@ -38,9 +41,16 @@ module Kitchen
           details = verify_export_clone(uuid, name, location, components)
           raise ActionFailed, "The VirtualBox export copy must be powered off" unless details["VMState"] == "poweroff"
 
-          yield uuid, details
+          disks = package_disk_identities(details, registered_base_disks)
+          info("Removing the Kitchen-generated SSH key from the export copy.")
+          scrub_export_clone(uuid, details, entries, disks)
+          stopped = verify_export_clone(uuid, name, location, components)
+          verify_export_disks(stopped, disks)
+          raise ActionFailed, "The VirtualBox export copy must be powered off" unless stopped["VMState"] == "poweroff"
+
+          yield uuid
         ensure
-          remove_export_clone(uuid, name, location, components)
+          remove_export_clone(uuid, name, location, components, disks)
         end
       end
 
@@ -63,27 +73,37 @@ module Kitchen
         details
       end
 
-      def remove_export_clone(uuid, name, location, components)
+      def verify_export_disks(details, disks)
+        unless disks && package_disk_identities(details, registered_base_disks) == disks
+          raise ActionFailed, "The VirtualBox export copy's disk ownership changed"
+        end
+      end
+
+      def remove_export_clone(uuid, name, location, components, disks)
         if registered_vms.any? { |_, id| id == uuid }
           details = verify_export_clone(uuid, name, location, components)
+          verify_export_disks(details, disks)
           case details["VMState"]
           when "running", "paused", "stuck", "aborted"
             vbox("controlvm", uuid, "poweroff")
           when "saved"
             vbox("discardstate", uuid)
           end
+          verify_export_disks(verify_export_clone(uuid, name, location, components), disks) unless details["VMState"] == "poweroff"
           vbox("unregistervm", uuid, "--delete")
         end
         if registered_vms.any? { |_, id| id == uuid } || registered_disk_paths.any? { |path| inside_directory?(path, location) }
           raise ActionFailed, "VirtualBox still has resources registered for the export copy"
         end
 
-        FileUtils.remove_entry_secure(location) if File.exist?(location)
+        # VBoxManage removes the registered copy. Never recursively erase a
+        # directory that may contain unregistered or replacement media.
+        Dir.rmdir(location) if File.exist?(location)
       rescue ActionFailed, SystemCallError, REXML::ParseException => e
         raise ActionFailed, "Could not clean up VirtualBox export copy #{uuid} in #{location}. Inspect it before retrying. #{e.message}"
       end
 
-      def scrub_export_clone(uuid, details, entries)
+      def scrub_export_clone(uuid, details, entries, disks)
         verify_export_boot_settings(details)
         offline = OFFLINE_EXPORT_SETTINGS.reject { |key, _| key.start_with?("audio_") && details["audio"] == "none" }
         adapters = details.select { |key, _| key.match?(/\Anic\d+\z/) }
@@ -97,6 +117,7 @@ module Kitchen
         vbox("modifyvm", uuid, *offline.values.flatten)
         verify_export_settings(uuid, offline.transform_values(&:last).merge(adapters.transform_values { "none" }), "isolate")
         verify_no_export_overrides(uuid)
+        verify_export_disks(vm_info(uuid), disks)
         vbox("startvm", uuid, "--type", "headless")
         scrub_guest_keys(uuid, entries)
         shutdown_export_clone(uuid)

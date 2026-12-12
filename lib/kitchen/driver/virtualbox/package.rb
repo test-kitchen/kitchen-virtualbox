@@ -39,9 +39,13 @@ module Kitchen
         details = stopped_package_vm(uuid, state)
         directory = vm_directory(state)
         require_no_export_clone(directory)
-        components = verify_package_source(uuid, state, key_history)
+        components, attachments = verify_package_source(uuid, state, key_history)
         architecture = package_architecture(details)
-        verify = -> { verify_package_source(uuid, state, key_history) }
+        verify = lambda do
+          unless verify_package_source(uuid, state, key_history) == [components, attachments]
+            raise ActionFailed, "VirtualBox media changed while packaging the instance"
+          end
+        end
         payload = ->(stage) { package_payload(uuid, directory, components, key_history, stage) }
         if defined?(Box::Package) && architecture
           Box::Package.new(output, provider: "virtualbox", architecture: architecture)
@@ -82,9 +86,7 @@ module Kitchen
       def package_payload(uuid, directory, components, key_history, stage)
         return export_package_payload(uuid, stage, components) if key_history.empty?
 
-        with_export_clone(uuid, directory, components) do |clone, details|
-          info("Removing the Kitchen-generated SSH key from the export copy.")
-          scrub_export_clone(clone, details, key_history)
+        with_export_clone(uuid, directory, components, key_history) do |clone|
           export_package_payload(clone, stage, components)
         end
       end
@@ -117,16 +119,31 @@ module Kitchen
           raise ActionFailed, "VirtualBox SSH key history changed while packaging the instance"
         end
 
-        package_components(uuid, vm_directory(current), stopped_package_vm(uuid, current))
+        details = stopped_package_vm(uuid, current)
+        components = package_components(uuid, vm_directory(current), details)
+        owned = verified_owned_disks(current).merge(verified_relocated_disks(uuid, details, current))
+        [components, package_disk_identities(details, owned)]
+      end
+
+      def package_disk_identities(details, inventory)
+        package_disks(details).to_h do |slot, path|
+          id = storage_disk_id(details, *slot)
+          identity = disk_identity(path, single_link: true)
+          unless identity && id && inventory[id] == path
+            raise ActionFailed, "Could not verify VirtualBox disk ownership for #{path}"
+          end
+
+          [slot, [id, identity]]
+        end
+      end
+
+      def package_disks(details)
+        storage_slots(details).reject { |_, path| %w{none emptydrive}.include?(path) }
       end
 
       def package_components(uuid, directory, details)
         directory = File.realpath(directory)
-        controllers = details.filter_map { |key, value| value if key.match?(/\Astoragecontrollername\d+\z/) }
-        disks = controllers.flat_map do |controller|
-          slot = /\A"#{Regexp.escape(controller)}-\d+-\d+"\z/
-          details.filter_map { |key, value| value if slot.match?(key) && !%w{none emptydrive}.include?(value) }
-        end
+        disks = package_disks(details).values
         config_file = details["CfgFile"]
         nvram = details["NvramFile"]
         # VirtualBox reports the default NVRAM path even for BIOS VMs without one.
