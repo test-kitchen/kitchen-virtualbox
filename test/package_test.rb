@@ -491,7 +491,141 @@ class PackageTest < Minitest::Test
     assert_portable_export(IO.popen(["/usr/bin/tar", "-xOf", @output, "box.ovf"], &:read))
   end
 
+  def test_refuses_core_without_publication_lock_before_any_provider_access
+    @driver.define_singleton_method(:state_file) { Object.new }
+    error = assert_raises(Kitchen::ActionFailed) { @driver.publish(@state) }
+    assert_match(/publication locking/, error.message)
+  end
+
+  def test_doctor_delegates_registry_selection_to_kitchen
+    driver = Kitchen::Driver::Virtualbox.new(box_registry: "https://boxes.example.org", box: { name: "team/ubuntu", version: "1.2.3" })
+    driver.finalize_config!(@driver.instance)
+    calls = []
+    driver.define_singleton_method(:validate_catalog_box) { |provider| calls << provider }
+    driver.send(:validate_box)
+    assert_equal(["virtualbox"], calls)
+  end
+
+  def test_publication_requires_a_completed_verification_of_this_session_and_a_sealed_guest
+    skip "Requires Core publication locking" unless Kitchen::StateFile.method_defined?(:with_publication_lock)
+
+    prepare_publication
+    file = Kitchen::StateFile.new(@root, "source")
+    invalid = [{ last_action: "setup" }, { last_error: "failure" }, { last_action_id: nil }, { verification_in_progress: true },
+               { publication_cleanup_pending: true }, { virtualbox_restore_pending: true }]
+    invalid.each do |change|
+      file.write(@state.merge(change))
+      error = assert_raises(Kitchen::ActionFailed) { @driver.publish(file.read) }
+      assert_match(/verify successfully/, error.message)
+    end
+    file.write(@state.merge(instance_session_id: SecureRandom.uuid))
+    assert_raises(Kitchen::ActionFailed) { @driver.publish(@state) }
+    file.write(@state)
+    @power = "running"
+    error = assert_raises(Kitchen::ActionFailed) { @driver.publish(@state) }
+    assert_match(/shut it down/, error.message)
+    @power = "poweroff"
+    File.write(@history, TOKEN)
+    error = assert_raises(Kitchen::ActionFailed) { @driver.publish(@state) }
+    assert_match(/Kitchen-generated SSH/, error.message)
+    assert_equal(@state, file.read)
+  end
+
+  def test_publication_does_not_hide_unexpected_ssh_cleanup_errors
+    skip "Requires Core publication locking" unless Kitchen::StateFile.method_defined?(:with_publication_lock)
+
+    prepare_publication
+    @driver.instance.transport.define_singleton_method(:cleanup!) { raise Kitchen::ActionFailed, "unexpected failure" }
+    error = assert_raises(Kitchen::ActionFailed) { @driver.publish(@state) }
+    assert_equal("unexpected failure", error.message)
+  end
+
+  def test_publication_requires_explicit_registry_credentials_and_exact_coordinates
+    skip "Requires the shared Cinc Boxes client" unless shared_client? && Kitchen::StateFile.method_defined?(:with_publication_lock)
+
+    token = ENV.delete("KITCHEN_CINC_BOXES_TOKEN")
+    begin
+      prepare_publication
+      error = assert_raises(Kitchen::ActionFailed) { @driver.publish(@state) }
+      assert_match(/KITCHEN_CINC_BOXES_TOKEN/, error.message)
+      ENV["KITCHEN_CINC_BOXES_TOKEN"] = "disposable"
+      registry = @driver.send(:publication_registry, "amd64")
+      assert_equal(["https://boxes.example.org", "team/ubuntu", "1.2.3", "virtualbox", "amd64"], registry.coordinates)
+      [{ publish_url: nil }, { publish_url: "http://example.org" }, { publish_box: "ubuntu" }, { publish_version: "latest" }].each do |invalid|
+        prepare_publication(**invalid)
+        assert_raises(Kitchen::ActionFailed) { @driver.publish(@state) }
+      end
+      assert_empty(Dir.glob(File.join(@vm_dir, "publish-*")))
+    ensure
+      ENV["KITCHEN_CINC_BOXES_TOKEN"] = token
+    end
+  end
+
+  def test_publication_uploads_the_sanitised_copy_and_preserves_local_export_and_source
+    skip "Requires shared packaging and atomic checkpoints" unless Kitchen::StateFile.method_defined?(:with_publication_lock)
+
+    prepare_publication
+    File.write(@output, "previous snapshot")
+    registry = Object.new
+    registry.define_singleton_method(:coordinates) { ["https://boxes.example.org", "team/ubuntu", "1.2.3", "virtualbox", "arm64"] }
+    registry.define_singleton_method(:release_key) { "a" * 64 }
+    registry.define_singleton_method(:prepare) { |resume:| raise if resume; "unreleased" }
+    test = self
+    registry.define_singleton_method(:publish) do |archive, active:, checksum:|
+      test.refute(active)
+      test.assert_equal(Digest::SHA256.file(archive).hexdigest, checksum)
+      test.assert_equal("#{OPERATOR_KEY}\n", IO.popen(["/usr/bin/tar", "-xOf", archive, "disk.vmdk"], &:read))
+      metadata = JSON.parse(IO.popen(["/usr/bin/tar", "-xOf", archive, "metadata.json"], &:read))
+      test.assert_equal({ "provider" => "virtualbox", "architecture" => "arm64" }, metadata)
+      "https://boxes.example.org/api/v1/box/team/ubuntu"
+    end
+    @driver.define_singleton_method(:publication_registry) do |architecture|
+      test.assert_equal("arm64", architecture)
+      registry
+    end
+
+    assert_equal("https://boxes.example.org/api/v1/box/team/ubuntu", @driver.publish(@state))
+    assert_equal("previous snapshot", File.read(@output))
+    assert_equal("#{ED25519}\n#{OPERATOR_KEY}\n", File.read(@disk))
+    assert_equal(@state, Kitchen::StateFile.new(@root, "source").read)
+    assert_empty(Dir.glob(File.join(@vm_dir, "{publish-,package-export-}*")))
+  end
+
   private
+
+  def shared_client?
+    require "kitchen/box/cinc_boxes"
+    true
+  rescue LoadError => e
+    raise unless e.path == "kitchen/box/cinc_boxes"
+
+    false
+  end
+
+  def prepare_publication(**overrides)
+    settings = { kitchen_root: @root, vboxmanage: "/usr/bin/false", publish_url: "https://boxes.example.org",
+                 publish_box: "team/ubuntu", publish_version: "1.2.3" }
+    @driver = Kitchen::Driver::Virtualbox.new(settings.merge(overrides))
+    file = Kitchen::StateFile.new(@root, "source")
+    transport = { name: "ssh" }
+    transport.define_singleton_method(:cleanup!) { raise Net::SSH::Disconnect, "guest shut down" }
+    @driver.finalize_config!(Instance.new("source", Logger.new(File::NULL), transport, file.path))
+    @state.merge!(virtualbox_name: "kitchen-source-#{TOKEN}", last_action: "verify", last_action_id: SecureRandom.uuid,
+      instance_session_id: SecureRandom.uuid)
+    file.write(@state)
+    File.chmod(0o700, @vm_dir)
+    mock_key_export(source_keys: "#{ED25519}\n#{OPERATOR_KEY}\n")
+    original = @driver.method(:vbox)
+    @power = "poweroff"
+    power = -> { @power }
+    @driver.define_singleton_method(:vbox) do |*args|
+      result = original.call(*args)
+      next result unless args.first(2) == ["showvminfo", PackageTest::TOKEN]
+
+      result.sub('name="source"', %{name="kitchen-source-#{PackageTest::TOKEN}"})
+        .sub('VMState="poweroff"', %{VMState="#{power.call}"}) + %{UUID="#{PackageTest::TOKEN}"\n}
+    end
+  end
 
   def mock_key_export(source_keys:, guest_result: nil, cleanup_failure: false, extra_data: {})
     @guest_home = File.join(@root, "guest home")

@@ -17,6 +17,7 @@ require "tmpdir" unless defined?(Dir.mktmpdir)
 require_relative "virtualbox/network"
 require_relative "virtualbox/owned_media"
 require_relative "virtualbox/package"
+require_relative "virtualbox/publish"
 require_relative "virtualbox/ssh_keys"
 
 module Kitchen
@@ -28,6 +29,9 @@ module Kitchen
       default_config :box
       default_config :box_manifest
       default_config :box_cache
+      default_config :publish_url
+      default_config :publish_box
+      default_config :publish_version
       default_config :cpus
       default_config :memory
       default_config :source_vm
@@ -52,6 +56,7 @@ module Kitchen
       include VirtualboxNetwork
       include VirtualboxOwnedMedia
       include VirtualboxPackage
+      include VirtualboxPublish
       include VirtualboxSshKeys
 
       module RestoreTransportGuard
@@ -142,6 +147,7 @@ module Kitchen
 
         directory = vm_directory(state)
         require_no_export_clone(directory)
+        VirtualboxPublicationArchive.discard(directory, state)
         uuid = registered_uuid(state)
         verify_clone_destination(state, directory) unless uuid || state[:virtualbox_linked_media]
         managed_vm_info(state) if uuid && (state[:virtualbox_restore_pending] || state[:virtualbox_linked_clone])
@@ -238,7 +244,9 @@ module Kitchen
       private
 
       def reset_missing_vm(state)
-        require_no_export_clone(vm_directory(state))
+        directory = vm_directory(state)
+        require_no_export_clone(directory)
+        VirtualboxPublicationArchive.discard(directory, state)
         state.delete(:ssh_key) if state.delete(:virtualbox_generated_key)
         state.delete(:username) if state.delete(:virtualbox_generated_key_user)
         state.delete(:virtualbox_key_injected)
@@ -459,6 +467,8 @@ module Kitchen
 
         box = config[:box]
         if box.is_a?(Hash)
+          return validate_catalog_box("virtualbox") if respond_to?(:validate_catalog_box, true)
+
           manifest = config[:box_manifest] || ENV[Box::Catalog::ENV_KEY]
           manifest = File.expand_path(manifest, config[:kitchen_root]) unless manifest.to_s.empty?
           catalog = Box::Catalog.new(manifest)

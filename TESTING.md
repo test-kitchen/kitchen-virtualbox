@@ -47,6 +47,35 @@ host key pairs and shut down the guest. Keep the operator's authorised key.
    Destroy all disposable instances and verify that their VMs, disks and
    Kitchen state have gone.
 
+## Test native publication
+
+Use the prepared Ubuntu fixture above, a disposable Cinc Boxes registry
+with a trusted HTTPS certificate and a test namespace. Run the suite with
+`TEST_KITCHEN_PATH` pointing to Core with the Cinc Boxes client and
+publication lock. Run `bundle exec rake test` to include the archive
+recovery and driver tests.
+
+1. Provision a marker in the guest and read it over SSH during verification.
+   Make a local `post_verify` hook fail. Check that `kitchen publish` refuses
+   the result before contacting the registry. Verify again without the
+   failure and confirm the running guest also blocks publication.
+2. Use a remote `post_verify` hook to seal the guest as above. In a subsequent
+   local hook, read the VM UUID for `KITCHEN_INSTANCE_NAME` from the project
+   state, confirm its registered name and configuration directory, request
+   ACPI shutdown and wait for `poweroff`. Fail the hook if shutdown times out.
+3. Record the source state, VM configuration and disk SHA-256. Return HTTP
+   503 for the first archive PUT. Check the retained file's mode (0600),
+   size and SHA-256 against its checkpoint. Retry the same publication and
+   check that no new clone boots. Confirm the registry serves the same bytes
+   without the publishing token and that the original VM and state match.
+4. Use two separate empty caches to run `kitchen doctor`, `create`, `exec`
+   and `destroy` against the pinned release. Verify the marker, access keys
+   and distinct host identities as for local export. Check that a second
+   publication to the active version fails before export.
+5. Check source SSH access, destroy it and run `kitchen build` with a new
+   version and the same hooks. Confirm release read-back and teardown.
+   Remove the disposable registry, credentials and guest resources.
+
 ## Verify a release
 
 The release workflow uses the organisation's `RUBYGEMS_API_KEY` secret to

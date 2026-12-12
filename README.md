@@ -318,6 +318,62 @@ cannot inspect the guest.
 See [the Ubuntu preparation and verification steps](TESTING.md#reusable-virtualbox-images)
 before distributing an image.
 
+## Publish a verified VirtualBox image to Cinc Boxes
+
+Use Test Kitchen 5 with publication locking, successful verification hooks
+and the shared Cinc Boxes client. Add the following options to your existing
+VirtualBox driver. Use a dedicated, unpublished version for this one variant.
+
+```yaml
+driver:
+  name: virtualbox
+  publish_url: https://boxes.example.org
+  publish_box: team/ubuntu
+  publish_version: "1.2.3"
+```
+
+Set `KITCHEN_CINC_BOXES_TOKEN` in the publishing process environment to a
+credential for the target namespace. Use the registry's HTTPS origin.
+Keep the token out of Kitchen configuration, guest provisioning and logs.
+
+1. Prepare a disposable Linux guest with Guest Additions, SSH and the default
+   Kitchen key injection. Install a separate operator public key for consumers.
+   Follow [the SSH host identity steps](TESTING.md#reusable-virtualbox-images).
+   Remove any secrets or sensitive guest data before distribution.
+2. Run `kitchen verify INSTANCE`. Seal the guest by removing its standard host
+   keys after configuring regeneration, then shut it down cleanly. Wait for
+   VirtualBox to report `poweroff`. The driver leaves the source stopped.
+3. Run `kitchen publish INSTANCE`. Kitchen removes its generated SSH access
+   from an isolated copy, uploads a private native box and reads the exact
+   release back through the public registry. Success reports the box, version,
+   `virtualbox/arm64` or `virtualbox/amd64` from the VM and the metadata URL.
+   Local snapshot export remains independent of publication.
+4. Consume the release in a new project with the operator key in its SSH
+   transport and an empty cache.
+
+```yaml
+driver:
+  name: virtualbox
+  box_registry: https://boxes.example.org
+  box:
+    name: team/ubuntu
+    version: "1.2.3"
+  insert_key: false
+```
+
+For `kitchen build INSTANCE`, automate preparation and use `post_verify`
+hooks to seal the guest and wait for shutdown. Build replaces any prior
+instance, then destroys the new source after successful publication. Without
+these hooks, a running guest fails the publication check.
+
+After an ambiguous upload or download failure, retry `kitchen publish` with
+the same instance, verification and destination. Kitchen keeps the private
+archive in the instance directory, checks its identity, size and SHA-256
+and reconciles an already active release. Reverification requires a new
+version if the previous export is pending. Destroy and replacement discard
+recorded exports. Unknown or changed archives block cleanup. Inspect the
+reported paths and move unexpected files aside before retrying.
+
 ## Shared folders
 
 Use `driver.synced_folders` to mount host directories in a Linux
