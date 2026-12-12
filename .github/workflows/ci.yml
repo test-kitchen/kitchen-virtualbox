@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   lint-unit:
-    uses: test-kitchen/.github/.github/workflows/lint-unit.yml@093e3ba04c898e6d8f769cb721ea08dda5f1612c
+    uses: test-kitchen/.github/.github/workflows/lint-unit.yml@d682ef1d1e05ff80a17775e8503fb59dba17d84b
     with:
       ruby_versions: '["4.0"]'
       bundle_without: development:smoke
@@ -66,6 +66,7 @@ jobs:
           ruby-version: "4.0"
           bundler-cache: true
       - run: bundle exec ruby -Ilib test/package_test.rb
+      - run: bundle exec ruby -Ilib test/blank_disk_test.rb --name /export/
 
   final:
     if: ${{ always() }}

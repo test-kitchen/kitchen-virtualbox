@@ -47,9 +47,14 @@ Dir.mktmpdir("kitchen-virtualbox-lifecycle") do |root|
       File.write("running", "")
     when "guestcontrol"
       abort "Unexpected SSH bootstrap" unless #{ssh} && ARGV[1, 4] == ["#{uuid}", "run", "--username", "vagrant"]
-      public_key = ARGV.last
-      abort "Missing generated public key" unless public_key.start_with?("ssh-ed25519 ")
-      File.write("installed-key", public_key)
+      if ARGV.last(2) == ["kitchen-key-home", "vagrant"]
+        puts "/home/vagrant"
+      else
+        public_key = ARGV.last
+        abort "Missing generated public key or verified guest home" unless public_key.start_with?("ssh-ed25519 ") &&
+          ARGV.each_cons(3).include?(["kitchen-key", "vagrant", "/home/vagrant"])
+        File.write("installed-key", public_key)
+      end
     when "controlvm"
       abort "Unexpected poweroff" unless ARGV == ["controlvm", "#{uuid}", "poweroff"]
       File.delete("running")

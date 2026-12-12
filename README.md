@@ -23,7 +23,9 @@ platforms:
 
 Kitchen selects the VirtualBox archive for the host architecture and verifies
 its size and SHA-256 before importing `box.ovf`. A trusted local `.box` path can
-also be used directly. The archive should contain one appliance.
+also be used directly. The archive should contain one appliance. Kitchen
+rejects a local box marked `arm64` or `amd64` before import if it does not
+match the host. Older provider-only boxes still work.
 
 For Linux, the driver boots the imported VM headless and forwards its SSH port to a
 loopback port. Bento bootstrap uses the guest's `vagrant` account and
@@ -266,25 +268,55 @@ unsupported.
 
 ## Packaging an instance
 
-Create a fresh instance with `driver.insert_key: false` and supply your own
-SSH credentials. Shut down the guest completely, then run
-`kitchen package INSTANCE` to create `INSTANCE.box` in the Kitchen root.
-The source VM stays registered and an existing output file is preserved.
-Set `driver.box` to the new archive to create another instance.
+Shut down the guest completely, then run `kitchen snapshot export INSTANCE`
+to create `INSTANCE.box` in the Kitchen root. With Test Kitchen 4.2, use
+`kitchen package INSTANCE`. The source VM stays powered off and
+registered with its original disks and SSH access. Packaging preserves any
+existing output file. Set `driver.box` to the new archive to create another
+instance.
 
-Packaging requires a fresh import with a recorded history of no Kitchen SSH
-key injection. Instances created by older driver versions must be recreated.
-The archive includes guest disk contents, including any credentials or data
-that you placed in the guest or inherited from the input box. The driver
-imports new VM disks as VDI. Packaging requires standalone VDI disks attached
-only to the source VM and a VM without connected optical media or shared
-folders.
+When Kitchen generated an SSH key during bootstrap, packaging boots an
+independent copy with networking and host sharing disabled. It removes the
+recorded public key from each affected account's `~/.ssh/authorized_keys`,
+verifies the key is absent, shuts the copy down cleanly and restores the
+copy's hardware settings for export. The boot requires working VirtualBox
+Guest Additions and access to the recorded guest accounts with their bootstrap
+password. An unavailable account, changed home or unverifiable key file
+prevents packaging. If a key update fails, retry packaging with a fresh copy.
+If cleanup fails, the error identifies the retained copy. Inspect it and
+resolve the leftover VM and files before retrying, replacing a missing
+instance or running `kitchen destroy`.
+
+Instances with a recorded history of no Kitchen key injection export while
+powered off. Use `driver.insert_key: false` with your own SSH credentials to
+create such an instance. Recreate older instances with ambiguous key history
+before packaging.
+
+The archive includes the guest's contents, including operator-installed SSH
+keys and any credentials or data you placed in the guest or inherited from the
+input box. Packaging requires standalone VDI disks attached only to the source
+VM and a VM without connected optical media or shared folders. Kitchen checks
+each disk against its recorded identity before export and again before
+publishing. Recreate an older instance that lacks disk ownership records.
 
 Packaging also requires portable virtual hardware. Remove host-connected serial
 ports, host or external TPM settings, and custom firmware logos before export.
 The exported box omits source NAT forwarding rules and remote-display
-certificate and key paths. Prepare the guest to regenerate its SSH host keys
-on first boot before distributing the box.
+certificate and key paths.
+
+### Prepare SSH host identities
+
+Prepare the template to generate missing SSH host keys on its first **networked**
+boot, before SSH starts. The temporary export copy boots without network
+adapters. An unconditional first-boot generator can give every import the
+same host key. For guests with injected keys, export stops if the copy still
+has standard OpenSSH private host keys (`/etc/ssh/ssh_host_*_key`) or Kitchen
+cannot inspect that directory. Kitchen leaves host keys untouched. Check any
+custom host key locations separately. Powered-off exports without key injection
+cannot inspect the guest.
+
+See [the Ubuntu preparation and verification steps](TESTING.md#reusable-virtualbox-images)
+before distributing an image.
 
 ## Shared folders
 
